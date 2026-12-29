@@ -1,0 +1,2307 @@
+import 'dotenv/config';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import cookieParser from 'cookie-parser';
+import multer from 'multer';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import {
+  getAllSettings,
+  getDb,
+  getSetting,
+  initDatabase,
+  roundMoney,
+  setSetting,
+  toSqlDate,
+} from './server/db';
+import {
+  clearSessionCookie,
+  extractToken,
+  generateReferCode,
+  generateSessionToken,
+  hashPassword,
+  hashToken,
+  isSafeImageUrl,
+  normalizeMobile,
+  sanitizeUser,
+  SESSION_TTL_DAYS,
+  setSessionCookie,
+  verifyPassword,
+} from './server/security';
+import {
+  getDownlineTeam,
+  getUserFullDetailsForAdmin,
+  processDueEarnings,
+  processEligibleReferralCommissions,
+} from './server/engine';
+
+interface AuthedRequest extends Request {
+  authToken?: string;
+  authTokenHash?: string;
+  currentUser?: ReturnType<typeof sanitizeUser>;
+  adminActorId?: number | null;
+  realUser?: ReturnType<typeof sanitizeUser>;
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype && file.mimetype.startsWith('image/')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only image files are allowed (PNG, JPG, WEBP, GIF).'));
+    }
+  },
+});
+
+async function resolveSession(req: AuthedRequest, _res: Response, next: NextFunction) {
+  try {
+    const token = extractToken(req);
+    if (!token) return next();
+
+    const db = getDb();
+    const tokenHash = hashToken(token);
+    const nowStr = toSqlDate();
+
+    const session = await db.queryOne<Record<string, any>>(
+      'SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?',
+      [tokenHash, nowStr],
+    );
+    if (!session) return next();
+
+    const userRow = await db.queryOne<Record<string, any>>(
+      'SELECT * FROM users WHERE id = ?',
+      [session.user_id],
+    );
+    if (!userRow) return next();
+
+    req.authToken = token;
+    req.authTokenHash = tokenHash;
+    req.currentUser = sanitizeUser(userRow);
+    req.adminActorId = session.admin_actor_id ? Number(session.admin_actor_id) : null;
+
+    if (req.adminActorId) {
+      const adminRow = await db.queryOne<Record<string, any>>(
+        'SELECT * FROM users WHERE id = ?',
+        [req.adminActorId],
+      );
+      req.realUser = adminRow ? sanitizeUser(adminRow) : req.currentUser;
+    } else {
+      req.realUser = req.currentUser;
+    }
+
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.currentUser) {
+    return res.status(401).json({ error: 'Please sign in to continue.' });
+  }
+  const isImpersonating = Boolean(req.adminActorId && req.realUser?.role === 'admin');
+  if (req.currentUser.is_banned && !isImpersonating) {
+    clearSessionCookie(req, res);
+    if (req.authTokenHash) {
+      void getDb().execute('DELETE FROM sessions WHERE token_hash = ?', [req.authTokenHash]).catch(() => {});
+    }
+    return res.status(403).json({
+      error: 'Your account has been banned by the administrator.',
+      banned: true,
+    });
+  }
+  next();
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.realUser || req.realUser.role !== 'admin') {
+    return res.status(403).json({ error: 'Administrator access required.' });
+  }
+  next();
+}
+
+function safeOriginCheck(req: AuthedRequest, res: Response, next: NextFunction) {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next();
+  // Requests carrying Authorization Bearer header are not vulnerable to CSRF cookies.
+  if (req.headers.authorization?.startsWith('Bearer ')) return next();
+  if (req.headers['x-requested-with'] === 'HOOR2027') return next();
+  const origin = req.headers.origin;
+  if (!origin) return next();
+  try {
+    const originHost = new URL(origin).host;
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    const expectedHost = forwardedHost || String(req.headers.host || '');
+    if (originHost === expectedHost) return next();
+  } catch {
+    // fall through
+  }
+  return res.status(403).json({ error: 'Invalid request origin.' });
+}
+
+function parseQuickAmounts(raw: string): number[] {
+  return String(raw || '')
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
+}
+
+function parseWithdrawalRulesList(raw: string): string[] {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*\d+[\.\)\-]\s*/, '').trim())
+    .filter(Boolean);
+}
+
+async function createUniqueReferCode(db = getDb()): Promise<string> {
+  for (let i = 0; i < 12; i++) {
+    const code = generateReferCode();
+    const exists = await db.queryOne<{ id: number }>(
+      'SELECT id FROM users WHERE refer_code = ?',
+      [code],
+    );
+    if (!exists) return code;
+  }
+  return `HOOR${Date.now().toString(36).toUpperCase().slice(-6)}`;
+}
+
+function safeExternalUrl(raw: string | null | undefined): string {
+  let trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed) && /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(\/|$)/.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function buildPublicSettings() {
+  const s = await getAllSettings();
+  const db = getDb();
+  const minPlanRow = await db.queryOne<{ min_price: number | null }>(
+    'SELECT MIN(price) AS min_price FROM plans WHERE is_active = 1',
+  );
+  const quick = parseQuickAmounts(s.quick_amounts);
+  const minDeposit = quick.length > 0 ? quick[0] : 500;
+  const rawFreeReward = s.free_reward_amount;
+  const freeRewardAmount =
+    rawFreeReward !== undefined && rawFreeReward !== '' && Number.isFinite(Number(rawFreeReward))
+      ? Math.max(0, Number(rawFreeReward))
+      : 50;
+  return {
+    site_name: s.site_name || 'HOOR-2027',
+    site_logo_url: s.site_logo_url || '/assets/aistudio/unnamed_ee986d89.jpg',
+    quick_amounts: quick,
+    withdrawal_rules: parseWithdrawalRulesList(s.withdrawal_rules),
+    min_withdrawal: Number(s.min_withdrawal || 300),
+    min_deposit: minDeposit,
+    min_plan_price: Number(minPlanRow?.min_price || minDeposit),
+    referral_l1_percent: Number(s.referral_l1_percent || 10),
+    referral_l2_percent: Number(s.referral_l2_percent || 2),
+    referral_l3_percent: Number(s.referral_l3_percent || 1),
+    support_info: s.support_info || '',
+    free_reward_amount: freeRewardAmount,
+    whatsapp_channel_url: safeExternalUrl(s.whatsapp_channel_url),
+    certificate_1_url: isSafeImageUrl(s.certificate_1_url) ? s.certificate_1_url.trim() : '',
+    certificate_2_url: isSafeImageUrl(s.certificate_2_url) ? s.certificate_2_url.trim() : '',
+    imgbb_configured: Boolean(s.imgbb_api_key && s.imgbb_api_key.trim().length > 0),
+  };
+}
+
+async function startServer() {
+  await initDatabase();
+  await processDueEarnings();
+
+  // Process due 24-hour earnings automatically every 60 seconds
+  setInterval(() => {
+    void processDueEarnings();
+  }, 60 * 1000);
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '6mb' }));
+  app.use(express.urlencoded({ extended: true }));
+  app.use(cookieParser());
+  app.use('/api', safeOriginCheck);
+  app.use('/api', resolveSession);
+
+  // =====================================================================
+  // PUBLIC CONFIG
+  // =====================================================================
+  app.get('/api/public-config', async (_req, res) => {
+    try {
+      const db = getDb();
+      const userCount = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM users');
+      const settings = await buildPublicSettings();
+      res.json({
+        ...settings,
+        has_users: Number(userCount?.cnt || 0) > 0,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load config.' });
+    }
+  });
+
+  // =====================================================================
+  // AUTH ROUTES (First Registered Account = Admin)
+  // =====================================================================
+  app.post('/api/auth/register', async (req: AuthedRequest, res) => {
+    try {
+      const fullName = String(req.body?.full_name || '').trim();
+      const mobile = normalizeMobile(req.body?.mobile || '');
+      const password = String(req.body?.password || '');
+      const referCodeInput = String(req.body?.refer_code || '').trim().toUpperCase();
+
+      if (fullName.length < 2) {
+        return res.status(400).json({ error: 'Please enter your full name.' });
+      }
+      if (mobile.length < 10 || mobile.length > 15) {
+        return res.status(400).json({ error: 'Please enter a valid mobile number (10–15 digits).' });
+      }
+      if (password.length < 6) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      }
+
+      const db = getDb();
+      const existing = await db.queryOne<{ id: number }>(
+        'SELECT id FROM users WHERE mobile = ?',
+        [mobile],
+      );
+      if (existing) {
+        return res.status(409).json({ error: 'This mobile number is already registered. Please sign in.' });
+      }
+
+      let referredById: number | null = null;
+      if (referCodeInput) {
+        const referrer = await db.queryOne<{ id: number }>(
+          'SELECT id FROM users WHERE UPPER(refer_code) = ?',
+          [referCodeInput],
+        );
+        if (!referrer) {
+          return res.status(400).json({ error: 'Invalid referral code. Leave it blank or enter a valid code.' });
+        }
+        referredById = Number(referrer.id);
+      }
+
+      const passwordHash = await hashPassword(password);
+      const myReferCode = await createUniqueReferCode(db);
+      const nowStr = toSqlDate();
+      const avatarSeed = `${myReferCode}-${Date.now().toString(36)}`;
+
+      const created = await db.transaction(async (tx) => {
+        // FIRST REGISTERED ACCOUNT RULE: If 0 users exist, this account becomes Admin.
+        const countRow = await tx.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM users');
+        const isFirstUser = Number(countRow?.cnt || 0) === 0;
+        const role = isFirstUser ? 'admin' : 'user';
+
+        const result = await tx.execute(
+          `INSERT INTO users (full_name, mobile, password_hash, refer_code, referred_by_id, role, deposit_balance, wallet_balance, avatar_seed, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+          [fullName, mobile, passwordHash, myReferCode, referredById, role, avatarSeed, nowStr, nowStr],
+        );
+        const userRow = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM users WHERE id = ?',
+          [result.insertId],
+        );
+        const token = generateSessionToken();
+        const expiresAt = toSqlDate(new Date(Date.now() + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000));
+        await tx.execute(
+          'INSERT INTO sessions (token_hash, user_id, admin_actor_id, expires_at, created_at) VALUES (?, ?, NULL, ?, ?)',
+          [hashToken(token), result.insertId, expiresAt, nowStr],
+        );
+        return { user: sanitizeUser(userRow), token };
+      });
+
+      setSessionCookie(req, res, created.token);
+      res.status(201).json({
+        user: created.user,
+        token: created.token,
+        is_impersonating: false,
+      });
+    } catch (err: any) {
+      if (String(err?.message || '').toLowerCase().includes('unique') || err?.code === 'ER_DUP_ENTRY') {
+        return res.status(409).json({ error: 'This mobile number is already registered.' });
+      }
+      res.status(500).json({ error: err.message || 'Registration failed.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req: AuthedRequest, res) => {
+    try {
+      const mobile = normalizeMobile(req.body?.mobile || '');
+      const password = String(req.body?.password || '');
+
+      if (!mobile || !password) {
+        return res.status(400).json({ error: 'Please enter your mobile number and password.' });
+      }
+
+      const db = getDb();
+      const userRow = await db.queryOne<Record<string, any>>(
+        'SELECT * FROM users WHERE mobile = ?',
+        [mobile],
+      );
+      if (!userRow) {
+        return res.status(401).json({ error: 'No account found with this mobile number.' });
+      }
+
+      const valid = await verifyPassword(password, userRow.password_hash);
+      if (!valid) {
+        return res.status(401).json({ error: 'Incorrect password. Please try again.' });
+      }
+
+      if (Boolean(Number(userRow.is_banned || 0))) {
+        return res.status(403).json({
+          error: 'Your account has been banned by the administrator. Please contact support for assistance.',
+          banned: true,
+        });
+      }
+
+      const token = generateSessionToken();
+      const nowStr = toSqlDate();
+      const expiresAt = toSqlDate(new Date(Date.now() + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000));
+      await db.execute(
+        'INSERT INTO sessions (token_hash, user_id, admin_actor_id, expires_at, created_at) VALUES (?, ?, NULL, ?, ?)',
+        [hashToken(token), userRow.id, expiresAt, nowStr],
+      );
+
+      setSessionCookie(req, res, token);
+      res.json({
+        user: sanitizeUser(userRow),
+        token,
+        is_impersonating: false,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Sign in failed.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req: AuthedRequest, res) => {
+    try {
+      if (req.authTokenHash) {
+        await getDb().execute('DELETE FROM sessions WHERE token_hash = ?', [req.authTokenHash]);
+      }
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Logout failed.' });
+    }
+  });
+
+  app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
+    await processDueEarnings();
+    const fresh = await getDb().queryOne<Record<string, any>>(
+      'SELECT * FROM users WHERE id = ?',
+      [req.currentUser!.id],
+    );
+    const settings = await buildPublicSettings();
+    res.json({
+      user: sanitizeUser(fresh),
+      is_impersonating: Boolean(req.adminActorId && req.realUser?.role === 'admin'),
+      admin_user: req.adminActorId && req.realUser?.role === 'admin' ? req.realUser : null,
+      settings,
+    });
+  });
+
+  app.post('/api/auth/return-admin', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      if (!req.adminActorId || req.realUser?.role !== 'admin') {
+        return res.status(403).json({ error: 'Not currently viewing as another user.' });
+      }
+      const db = getDb();
+      await db.execute(
+        'UPDATE sessions SET user_id = ?, admin_actor_id = NULL WHERE token_hash = ?',
+        [req.adminActorId, req.authTokenHash],
+      );
+      const adminRow = await db.queryOne<Record<string, any>>(
+        'SELECT * FROM users WHERE id = ?',
+        [req.adminActorId],
+      );
+      res.json({ user: sanitizeUser(adminRow), is_impersonating: false });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not return to admin panel.' });
+    }
+  });
+
+  // =====================================================================
+  // IMGBB IMAGE UPLOAD PROXY
+  // =====================================================================
+  app.post('/api/upload', requireAuth, (req, res, next) => {
+    upload.single('image')(req, res, (err: any) => {
+      if (err) return res.status(400).json({ error: err.message || 'Invalid image upload.' });
+      next();
+    });
+  }, async (req: AuthedRequest, res) => {
+    try {
+      const apiKey = (await getSetting('imgbb_api_key')).trim();
+      if (!apiKey) {
+        return res.status(400).json({
+          error:
+            'Image uploads are not configured yet. Please set the ImgBB API key in Admin Panel → Settings.',
+        });
+      }
+
+      let base64Image = '';
+      if (req.file) {
+        base64Image = req.file.buffer.toString('base64');
+      } else if (typeof req.body?.image_base64 === 'string' && req.body.image_base64.trim()) {
+        base64Image = req.body.image_base64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+      } else {
+        return res.status(400).json({ error: 'No image file provided.' });
+      }
+
+      const form = new URLSearchParams();
+      form.append('key', apiKey);
+      form.append('image', base64Image);
+
+      const response = await fetch('https://api.imgbb.com/1/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form.toString(),
+      });
+
+      const payload = (await response.json()) as any;
+      if (!response.ok || !payload?.success || !payload?.data?.url) {
+        const msg =
+          payload?.error?.message ||
+          'ImgBB rejected the image upload. Verify your ImgBB API key in Admin Panel Settings.';
+        return res.status(400).json({ error: msg });
+      }
+
+      res.json({ url: String(payload.data.url), display_url: String(payload.data.display_url || payload.data.url) });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to upload image to ImgBB.' });
+    }
+  });
+
+  // =====================================================================
+  // USER DASHBOARD & DATA
+  // =====================================================================
+  app.get('/api/dashboard', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      await processDueEarnings();
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const userRow = await db.queryOne<Record<string, any>>(
+        'SELECT * FROM users WHERE id = ?',
+        [userId],
+      );
+      const activePlans = await db.query<Record<string, any>>(
+        `SELECT * FROM user_plans WHERE user_id = ? AND status = 'active' ORDER BY id DESC`,
+        [userId],
+      );
+      const recentTransactions = await db.query<Record<string, any>>(
+        `SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 6`,
+        [userId],
+      );
+      const teamRow = await db.queryOne<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM users WHERE referred_by_id = ?',
+        [userId],
+      );
+      const earningsRow = await db.queryOne<{ total: number }>(
+        `SELECT COALESCE(SUM(amount), 0) AS total FROM transactions WHERE user_id = ? AND direction = 'credit' AND balance_type = 'wallet'`,
+        [userId],
+      );
+      const approvedRewardRow = await db.queryOne<{ id: number }>(
+        `SELECT id FROM whatsapp_rewards WHERE user_id = ? AND status = 'approved' LIMIT 1`,
+        [userId],
+      );
+      const latestRewardRow = await db.queryOne<{ status: string }>(
+        `SELECT status FROM whatsapp_rewards WHERE user_id = ? ORDER BY id DESC LIMIT 1`,
+        [userId],
+      );
+      const whatsappRewardStatus = approvedRewardRow
+        ? 'approved'
+        : (latestRewardRow?.status || 'none');
+      const settings = await buildPublicSettings();
+
+      res.json({
+        user: sanitizeUser(userRow),
+        active_plans: activePlans,
+        recent_transactions: recentTransactions.map((t) => ({
+          ...t,
+          amount: Number(t.amount || 0),
+          meta: t.meta_json ? safeJsonParse(t.meta_json) : null,
+        })),
+        stats: {
+          direct_team: Number(teamRow?.cnt || 0),
+          total_wallet_earnings: Number(earningsRow?.total || 0),
+          active_plan_count: activePlans.length,
+        },
+        whatsapp_reward_status: whatsappRewardStatus,
+        settings,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load dashboard.' });
+    }
+  });
+
+  // =====================================================================
+  // PLANS (User)
+  // =====================================================================
+  app.get('/api/plans', requireAuth, async (_req, res) => {
+    try {
+      const plans = await getDb().query<Record<string, any>>(
+        'SELECT * FROM plans WHERE is_active = 1 ORDER BY price ASC, id ASC',
+      );
+      res.json({
+        plans: plans.map((p) => ({
+          ...p,
+          id: Number(p.id),
+          price: Number(p.price),
+          daily_earning: Number(p.daily_earning),
+          duration_days: Number(p.duration_days),
+          total_return: Number(p.total_return),
+          is_active: Boolean(p.is_active),
+        })),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load plans.' });
+    }
+  });
+
+  app.get('/api/my-plans', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      await processDueEarnings();
+      const rows = await getDb().query<Record<string, any>>(
+        'SELECT * FROM user_plans WHERE user_id = ? ORDER BY id DESC',
+        [req.currentUser!.id],
+      );
+      res.json({ plans: rows });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load active plans.' });
+    }
+  });
+
+  app.post('/api/plans/:id/activate', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const planId = Number(req.params.id);
+      if (!Number.isInteger(planId) || planId <= 0) {
+        return res.status(400).json({ error: 'Invalid plan selected.' });
+      }
+      const userId = req.currentUser!.id;
+      const db = getDb();
+
+      const outcome = await db.transaction(async (tx) => {
+        const plan = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM plans WHERE id = ? AND is_active = 1',
+          [planId],
+        );
+        if (!plan) {
+          throw { status: 404, message: 'This investment plan is no longer available.' };
+        }
+        const user = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM users WHERE id = ?',
+          [userId],
+        );
+        const price = roundMoney(Number(plan.price));
+        const depositBalance = roundMoney(Number(user?.deposit_balance || 0));
+
+        if (depositBalance < price) {
+          throw {
+            status: 400,
+            message: `Insufficient Deposit Balance. You need Rs ${price.toLocaleString('en-PK')} to activate this plan. Please deposit first.`,
+          };
+        }
+
+        const now = new Date();
+        const nowStr = toSqlDate(now);
+        const dailyEarning = roundMoney(Number(plan.daily_earning));
+        const durationDays = Number(plan.duration_days);
+        const totalReturn = roundMoney(dailyEarning * durationDays);
+        const isInstant = plan.first_earning_type === 'instant';
+
+        // Atomic balance check & deduct
+        const deduct = await tx.execute(
+          'UPDATE users SET deposit_balance = ROUND(deposit_balance - ?, 2), updated_at = ? WHERE id = ? AND deposit_balance >= ?',
+          [price, nowStr, userId, price],
+        );
+        if (deduct.affectedRows === 0) {
+          throw { status: 400, message: 'Insufficient Deposit Balance. Please deposit first.' };
+        }
+
+        let daysPaid = 0;
+        let totalEarned = 0;
+        let status = 'active';
+        let nextEarningAt: string | null = toSqlDate(new Date(now.getTime() + 24 * 60 * 60 * 1000));
+        let completedAt: string | null = null;
+
+        if (isInstant) {
+          daysPaid = 1;
+          totalEarned = dailyEarning;
+          if (durationDays <= 1) {
+            status = 'completed';
+            nextEarningAt = null;
+            completedAt = nowStr;
+          }
+        }
+
+        const upRes = await tx.execute(
+          `INSERT INTO user_plans
+            (user_id, plan_id, plan_name, plan_image_url, price, daily_earning, duration_days, total_return, first_earning_type, days_paid, total_earned, activation_source, status, started_at, next_earning_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'user', ?, ?, ?, ?)`,
+          [
+            userId,
+            planId,
+            plan.name,
+            plan.image_url || null,
+            price,
+            dailyEarning,
+            durationDays,
+            totalReturn,
+            plan.first_earning_type,
+            daysPaid,
+            totalEarned,
+            status,
+            nowStr,
+            nextEarningAt,
+            completedAt,
+          ],
+        );
+
+        await tx.execute(
+          `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+           VALUES (?, 'plan_activation', 'debit', 'deposit', ?, ?, ?, 'completed', ?)`,
+          [
+            userId,
+            price,
+            JSON.stringify({ plan_id: planId, user_plan_id: upRes.insertId, plan_name: plan.name }),
+            `Activated plan: ${plan.name}`,
+            nowStr,
+          ],
+        );
+
+        if (isInstant) {
+          await tx.execute(
+            'UPDATE users SET wallet_balance = ROUND(wallet_balance + ?, 2), updated_at = ? WHERE id = ?',
+            [dailyEarning, nowStr, userId],
+          );
+          await tx.execute(
+            `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+             VALUES (?, 'plan_earning', 'credit', 'wallet', ?, ?, ?, 'completed', ?)`,
+            [
+              userId,
+              dailyEarning,
+              JSON.stringify({
+                user_plan_id: upRes.insertId,
+                plan_name: plan.name,
+                day_number: 1,
+                duration_days: durationDays,
+                instant: true,
+              }),
+              `Instant first earning (1/${durationDays}) — ${plan.name}`,
+              nowStr,
+            ],
+          );
+        }
+
+        // Release eligible 3-level referral commissions ONLY for user-activated plans!
+        const commissionsPaid = await processEligibleReferralCommissions(userId, tx);
+
+        const updatedUser = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM users WHERE id = ?',
+          [userId],
+        );
+        return {
+          user: sanitizeUser(updatedUser),
+          user_plan_id: upRes.insertId,
+          instant_earning_credited: isInstant ? dailyEarning : 0,
+          commissions_released: commissionsPaid,
+        };
+      });
+
+      res.status(201).json(outcome);
+    } catch (err: any) {
+      if (err?.status) return res.status(err.status).json({ error: err.message });
+      res.status(500).json({ error: err.message || 'Could not activate plan.' });
+    }
+  });
+
+  // =====================================================================
+  // DEPOSITS (User)
+  // =====================================================================
+  app.get('/api/payment-methods/deposit', requireAuth, async (_req, res) => {
+    try {
+      const methods = await getDb().query<Record<string, any>>(
+        `SELECT * FROM payment_methods WHERE type = 'deposit' AND is_active = 1 ORDER BY id ASC`,
+      );
+      res.json({ methods });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load deposit methods.' });
+    }
+  });
+
+  app.post('/api/deposits', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const amount = roundMoney(Number(req.body?.amount || 0));
+      const methodId = Number(req.body?.method_id || 0);
+      const screenshotUrl = String(req.body?.screenshot_url || '').trim();
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({ error: 'Please enter a valid deposit amount.' });
+      }
+      if (!methodId) {
+        return res.status(400).json({ error: 'Please select a deposit method.' });
+      }
+      if (!isSafeImageUrl(screenshotUrl)) {
+        return res.status(400).json({ error: 'Please upload your payment screenshot before submitting.' });
+      }
+
+      const db = getDb();
+      const method = await db.queryOne<Record<string, any>>(
+        `SELECT * FROM payment_methods WHERE id = ? AND type = 'deposit' AND is_active = 1`,
+        [methodId],
+      );
+      if (!method) {
+        return res.status(404).json({ error: 'Selected deposit method is unavailable.' });
+      }
+
+      const nowStr = toSqlDate();
+      const result = await db.execute(
+        `INSERT INTO deposits (user_id, amount, method_id, method_name, screenshot_url, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+        [req.currentUser!.id, amount, method.id, method.name, screenshotUrl, nowStr],
+      );
+
+      res.status(201).json({
+        id: result.insertId,
+        status: 'pending',
+        message: 'Deposit request submitted! It will be added to your Deposit Balance once approved.',
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not submit deposit.' });
+    }
+  });
+
+  app.get('/api/deposits/my', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const rows = await getDb().query<Record<string, any>>(
+        'SELECT * FROM deposits WHERE user_id = ? ORDER BY id DESC',
+        [req.currentUser!.id],
+      );
+      res.json({ deposits: rows });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load deposit history.' });
+    }
+  });
+
+  // =====================================================================
+  // WITHDRAWALS (User)
+  // =====================================================================
+  app.get('/api/payment-methods/withdrawal', requireAuth, async (_req, res) => {
+    try {
+      const methods = await getDb().query<Record<string, any>>(
+        `SELECT * FROM payment_methods WHERE type = 'withdrawal' AND is_active = 1 ORDER BY id ASC`,
+      );
+      res.json({ methods });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load withdrawal methods.' });
+    }
+  });
+
+  app.post('/api/withdrawals/bind-account', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const methodId = Number(req.body?.method_id || 0);
+      const accountNumber = String(req.body?.account_number || '').trim();
+      const accountTitle = String(req.body?.account_title || '').trim();
+
+      if (!methodId) return res.status(400).json({ error: 'Please select a withdrawal method.' });
+      if (accountNumber.length < 5) return res.status(400).json({ error: 'Please enter a valid account number.' });
+      if (accountTitle.length < 2) return res.status(400).json({ error: 'Please enter the account title.' });
+
+      const db = getDb();
+      const method = await db.queryOne<Record<string, any>>(
+        `SELECT * FROM payment_methods WHERE id = ? AND type = 'withdrawal' AND is_active = 1`,
+        [methodId],
+      );
+      if (!method) return res.status(404).json({ error: 'Selected withdrawal method is unavailable.' });
+
+      await db.execute(
+        `UPDATE users SET withdraw_method_id = ?, withdraw_method_name = ?, withdraw_account_number = ?, withdraw_account_title = ?, updated_at = ?
+         WHERE id = ?`,
+        [method.id, method.name, accountNumber, accountTitle, toSqlDate(), req.currentUser!.id],
+      );
+
+      const updated = await db.queryOne<Record<string, any>>(
+        'SELECT * FROM users WHERE id = ?',
+        [req.currentUser!.id],
+      );
+      res.json({ user: sanitizeUser(updated), message: 'Withdrawal account saved successfully.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to bind withdrawal account.' });
+    }
+  });
+
+  app.get('/api/withdrawals/info', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      await processDueEarnings();
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const userRow = await db.queryOne<Record<string, any>>(
+        'SELECT * FROM users WHERE id = ?',
+        [userId],
+      );
+      const activePlanRow = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM user_plans WHERE user_id = ? AND status = 'active'`,
+        [userId],
+      );
+      const settings = await buildPublicSettings();
+      const methods = await db.query<Record<string, any>>(
+        `SELECT * FROM payment_methods WHERE type = 'withdrawal' AND is_active = 1 ORDER BY id ASC`,
+      );
+      // IMPORTANT: NEVER send withdrawal_tax_percent on the withdrawal form endpoint!
+      res.json({
+        wallet_balance: Number(userRow?.wallet_balance || 0),
+        bound_account: userRow?.withdraw_account_number
+          ? {
+              method_id: userRow.withdraw_method_id ? Number(userRow.withdraw_method_id) : null,
+              method_name: userRow.withdraw_method_name,
+              account_number: userRow.withdraw_account_number,
+              account_title: userRow.withdraw_account_title,
+            }
+          : null,
+        has_active_plan: Number(activePlanRow?.cnt || 0) > 0,
+        active_plans_count: Number(activePlanRow?.cnt || 0),
+        min_withdrawal: settings.min_withdrawal,
+        withdrawal_rules: settings.withdrawal_rules,
+        methods,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load withdrawal info.' });
+    }
+  });
+
+  app.post('/api/withdrawals', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      await processDueEarnings();
+      const requestedAmount = roundMoney(Number(req.body?.amount || 0));
+      if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+        return res.status(400).json({ error: 'Please enter a valid withdrawal amount.' });
+      }
+
+      const db = getDb();
+      const userId = req.currentUser!.id;
+
+      const result = await db.transaction(async (tx) => {
+        const user = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM users WHERE id = ?',
+          [userId],
+        );
+        if (!user) throw { status: 404, message: 'User not found.' };
+
+        if (!user.withdraw_account_number || !user.withdraw_method_name || !user.withdraw_account_title) {
+          throw { status: 400, message: 'Please bind your withdrawal account before requesting a withdrawal.' };
+        }
+
+        const activePlanRow = await tx.queryOne<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt FROM user_plans WHERE user_id = ? AND status = 'active'`,
+          [userId],
+        );
+        if (!activePlanRow || Number(activePlanRow.cnt) < 1) {
+          throw {
+            status: 400,
+            message: 'An active investment plan is required before you can place a withdrawal.',
+          };
+        }
+
+        const settings = await getAllSettings(tx);
+        const minW = Number(settings.min_withdrawal || 300);
+        if (requestedAmount < minW) {
+          throw { status: 400, message: `Minimum withdrawal amount is Rs ${minW.toLocaleString('en-PK')}.` };
+        }
+
+        const deduct = await tx.execute(
+          'UPDATE users SET wallet_balance = ROUND(wallet_balance - ?, 2), updated_at = ? WHERE id = ? AND wallet_balance >= ?',
+          [requestedAmount, toSqlDate(), userId, requestedAmount],
+        );
+        if (deduct.affectedRows === 0) {
+          throw { status: 400, message: 'Insufficient Wallet Balance.' };
+        }
+
+        const taxPercent = Number(settings.withdrawal_tax_percent || 0);
+        const taxAmount = roundMoney((requestedAmount * taxPercent) / 100);
+        const netAmount = roundMoney(requestedAmount - taxAmount);
+        const nowStr = toSqlDate();
+
+        const wRes = await tx.execute(
+          `INSERT INTO withdrawals
+            (user_id, requested_amount, tax_percent, tax_amount, net_amount, method_id, method_name, account_number, account_title, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+          [
+            userId,
+            requestedAmount,
+            taxPercent,
+            taxAmount,
+            netAmount,
+            user.withdraw_method_id || null,
+            user.withdraw_method_name,
+            user.withdraw_account_number,
+            user.withdraw_account_title,
+            nowStr,
+          ],
+        );
+
+        await tx.execute(
+          `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+           VALUES (?, 'withdrawal', 'debit', 'wallet', ?, ?, ?, 'pending', ?)`,
+          [
+            userId,
+            requestedAmount,
+            JSON.stringify({
+              withdrawal_id: wRes.insertId,
+              requested_amount: requestedAmount,
+              tax_percent: taxPercent,
+              tax_amount: taxAmount,
+              net_amount: netAmount,
+              method_name: user.withdraw_method_name,
+              account_number: user.withdraw_account_number,
+            }),
+            `Withdrawal to ${user.withdraw_method_name} (${user.withdraw_account_number})`,
+            nowStr,
+          ],
+        );
+
+        const freshUser = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM users WHERE id = ?',
+          [userId],
+        );
+        return {
+          id: wRes.insertId,
+          wallet_balance: Number(freshUser?.wallet_balance || 0),
+          message: 'Withdrawal request submitted successfully. You can track it in Withdrawal History.',
+        };
+      });
+
+      res.status(201).json(result);
+    } catch (err: any) {
+      if (err?.status) return res.status(err.status).json({ error: err.message });
+      res.status(500).json({ error: err.message || 'Could not submit withdrawal.' });
+    }
+  });
+
+  app.get('/api/withdrawals/my', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const rows = await getDb().query<Record<string, any>>(
+        'SELECT * FROM withdrawals WHERE user_id = ? ORDER BY id DESC',
+        [req.currentUser!.id],
+      );
+      res.json({ withdrawals: rows });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load withdrawal history.' });
+    }
+  });
+
+  // =====================================================================
+  // TRANSACTIONS & TEAM & PROMO CODES (User)
+  // =====================================================================
+  app.get('/api/transactions/my', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const typeFilter = String(req.query.type || '').trim();
+      const db = getDb();
+      let rows: Record<string, any>[];
+      if (typeFilter && typeFilter !== 'all') {
+        rows = await db.query(
+          'SELECT * FROM transactions WHERE user_id = ? AND type = ? ORDER BY id DESC LIMIT 300',
+          [req.currentUser!.id, typeFilter],
+        );
+      } else {
+        rows = await db.query(
+          'SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 300',
+          [req.currentUser!.id],
+        );
+      }
+      res.json({
+        transactions: rows.map((t) => ({
+          ...t,
+          amount: Number(t.amount || 0),
+          meta: t.meta_json ? safeJsonParse(t.meta_json) : null,
+        })),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load transaction history.' });
+    }
+  });
+
+  app.get('/api/team', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const team = await getDownlineTeam(req.currentUser!.id);
+      const settings = await buildPublicSettings();
+      res.json({
+        refer_code: req.currentUser!.refer_code,
+        rates: {
+          1: settings.referral_l1_percent,
+          2: settings.referral_l2_percent,
+          3: settings.referral_l3_percent,
+        },
+        ...team,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load team data.' });
+    }
+  });
+
+  app.post('/api/promo/redeem', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const codeInput = String(req.body?.code || '').trim().toUpperCase();
+      if (!codeInput) return res.status(400).json({ error: 'Please enter a promo code.' });
+
+      const userId = req.currentUser!.id;
+      const db = getDb();
+
+      const result = await db.transaction(async (tx) => {
+        const promo = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM promo_codes WHERE UPPER(code) = ?',
+          [codeInput],
+        );
+        if (!promo) throw { status: 404, message: 'Promo code not found. Please check and try again.' };
+        if (!promo.is_active) throw { status: 400, message: 'This promo code is currently inactive.' };
+
+        const now = new Date();
+        if (promo.expires_at) {
+          const exp = new Date(String(promo.expires_at).replace(' ', 'T') + (String(promo.expires_at).endsWith('Z') ? '' : 'Z'));
+          if (!Number.isNaN(exp.getTime()) && exp.getTime() < now.getTime()) {
+            throw { status: 400, message: 'This promo code has expired.' };
+          }
+        }
+
+        if (Number(promo.used_count) >= Number(promo.max_uses)) {
+          throw { status: 400, message: 'This promo code has reached its usage limit.' };
+        }
+
+        if (Number(promo.one_time_per_user) === 1) {
+          const redeemed = await tx.queryOne<{ id: number }>(
+            'SELECT id FROM promo_redemptions WHERE promo_code_id = ? AND user_id = ?',
+            [promo.id, userId],
+          );
+          if (redeemed) {
+            throw { status: 400, message: 'You have already claimed this promo code.' };
+          }
+        }
+
+        const reward = roundMoney(Number(promo.reward_amount));
+        const nowStr = toSqlDate(now);
+
+        await tx.execute(
+          'UPDATE promo_codes SET used_count = used_count + 1 WHERE id = ? AND used_count < max_uses',
+          [promo.id],
+        );
+        await tx.execute(
+          'INSERT INTO promo_redemptions (promo_code_id, user_id, reward_amount, redeemed_at) VALUES (?, ?, ?, ?)',
+          [promo.id, userId, reward, nowStr],
+        );
+        await tx.execute(
+          'UPDATE users SET wallet_balance = ROUND(wallet_balance + ?, 2), updated_at = ? WHERE id = ?',
+          [reward, nowStr, userId],
+        );
+        await tx.execute(
+          `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+           VALUES (?, 'promo_reward', 'credit', 'wallet', ?, ?, ?, 'completed', ?)`,
+          [
+            userId,
+            reward,
+            JSON.stringify({ code: promo.code, promo_code_id: Number(promo.id) }),
+            `Promo code reward: ${promo.code}`,
+            nowStr,
+          ],
+        );
+
+        const fresh = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM users WHERE id = ?',
+          [userId],
+        );
+        return {
+          reward_amount: reward,
+          code: promo.code,
+          wallet_balance: Number(fresh?.wallet_balance || 0),
+          message: `Congratulations! Rs ${reward.toLocaleString('en-PK')} has been added to your Wallet Balance.`,
+        };
+      });
+
+      res.json(result);
+    } catch (err: any) {
+      if (err?.status) return res.status(err.status).json({ error: err.message });
+      res.status(500).json({ error: err.message || 'Could not redeem promo code.' });
+    }
+  });
+
+  app.get('/api/promo/my-redemptions', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const rows = await getDb().query<Record<string, any>>(
+        `SELECT r.id, r.reward_amount, r.redeemed_at, p.code
+         FROM promo_redemptions r
+         LEFT JOIN promo_codes p ON p.id = r.promo_code_id
+         WHERE r.user_id = ?
+         ORDER BY r.id DESC`,
+        [req.currentUser!.id],
+      );
+      res.json({ redemptions: rows });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load claimed promo codes.' });
+    }
+  });
+
+  // =====================================================================
+  // ADMIN PANEL ROUTES
+  // =====================================================================
+  app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      await processDueEarnings();
+      const db = getDb();
+      const todayPrefix = toSqlDate().slice(0, 10);
+
+      const totalUsers = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM users');
+      const depositsAgg = await db.queryOne<{ approved: number; pending: number; pending_cnt: number }>(
+        `SELECT
+           COALESCE(SUM(CASE WHEN status = 'approved' THEN amount ELSE 0 END), 0) AS approved,
+           COALESCE(SUM(CASE WHEN status = 'pending' THEN amount ELSE 0 END), 0) AS pending,
+           SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt
+         FROM deposits`,
+      );
+      const withdrawalsAgg = await db.queryOne<{ approved: number; approved_net: number; pending: number; pending_cnt: number }>(
+        `SELECT
+           COALESCE(SUM(CASE WHEN status = 'approved' THEN requested_amount ELSE 0 END), 0) AS approved,
+           COALESCE(SUM(CASE WHEN status = 'approved' THEN net_amount ELSE 0 END), 0) AS approved_net,
+           COALESCE(SUM(CASE WHEN status = 'pending' THEN requested_amount ELSE 0 END), 0) AS pending,
+           SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt
+         FROM withdrawals`,
+      );
+      const plansAgg = await db.queryOne<{ active_cnt: number; total_investment: number }>(
+        `SELECT
+           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_cnt,
+           COALESCE(SUM(price), 0) AS total_investment
+         FROM user_plans`,
+      );
+      const earningsAgg = await db.queryOne<{ total: number }>(
+        `SELECT COALESCE(SUM(amount), 0) AS total FROM transactions WHERE type = 'plan_earning'`,
+      );
+      const commAgg = await db.queryOne<{ total: number }>(
+        `SELECT COALESCE(SUM(commission_amount), 0) AS total FROM referral_commissions`,
+      );
+      const todayDeps = await db.queryOne<{ total: number }>(
+        `SELECT COALESCE(SUM(amount), 0) AS total FROM deposits WHERE status = 'approved' AND created_at LIKE ?`,
+        [`${todayPrefix}%`],
+      );
+      const todayWith = await db.queryOne<{ total: number }>(
+        `SELECT COALESCE(SUM(requested_amount), 0) AS total FROM withdrawals WHERE status = 'approved' AND created_at LIKE ?`,
+        [`${todayPrefix}%`],
+      );
+
+      res.json({
+        total_users: Number(totalUsers?.cnt || 0),
+        total_deposits_approved: Number(depositsAgg?.approved || 0),
+        total_deposits_pending: Number(depositsAgg?.pending || 0),
+        pending_deposits_count: Number(depositsAgg?.pending_cnt || 0),
+        total_withdrawals_approved: Number(withdrawalsAgg?.approved || 0),
+        total_withdrawals_net_paid: Number(withdrawalsAgg?.approved_net || 0),
+        total_withdrawals_pending: Number(withdrawalsAgg?.pending || 0),
+        pending_withdrawals_count: Number(withdrawalsAgg?.pending_cnt || 0),
+        total_active_plans: Number(plansAgg?.active_cnt || 0),
+        total_plan_investment: Number(plansAgg?.total_investment || 0),
+        total_earnings_paid: Number(earningsAgg?.total || 0),
+        total_referral_commission_paid: Number(commAgg?.total || 0),
+        today_deposits: Number(todayDeps?.total || 0),
+        today_withdrawals: Number(todayWith?.total || 0),
+        db_driver: db.driver,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load admin overview.' });
+    }
+  });
+
+  app.get('/api/admin/pending-counts', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const db = getDb();
+      const depRow = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM deposits WHERE status = 'pending'`,
+      );
+      const withRow = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM withdrawals WHERE status = 'pending'`,
+      );
+      const waRow = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM whatsapp_rewards WHERE status = 'pending'`,
+      );
+      res.json({
+        pending_deposits: Number(depRow?.cnt || 0),
+        pending_withdrawals: Number(withRow?.cnt || 0),
+        pending_whatsapp: Number(waRow?.cnt || 0),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load pending counts.' });
+    }
+  });
+
+  // Users Management (STRICT 10 PER PAGE PAGINATION)
+  app.get('/api/admin/users', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const page = Math.max(1, Math.floor(Number(req.query.page || 1)));
+      const perPage = 10;
+      const offset = (page - 1) * perPage;
+      const search = String(req.query.search || '').trim();
+      const db = getDb();
+
+      let whereSql = '';
+      const params: any[] = [];
+      if (search) {
+        whereSql = 'WHERE full_name LIKE ? OR mobile LIKE ? OR refer_code LIKE ?';
+        const like = `%${search}%`;
+        params.push(like, like, like);
+      }
+
+      const countRow = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM users ${whereSql}`,
+        params,
+      );
+      const total = Number(countRow?.cnt || 0);
+      const totalPages = Math.max(1, Math.ceil(total / perPage));
+
+      const users = await db.query<Record<string, any>>(
+        `SELECT id, full_name, mobile, refer_code, referred_by_id, role, is_banned, deposit_balance, wallet_balance,
+                avatar_seed, withdraw_method_name, withdraw_account_number, withdraw_account_title, created_at
+         FROM users ${whereSql}
+         ORDER BY id DESC
+         LIMIT 10 OFFSET ?`,
+        [...params, offset],
+      );
+
+      res.json({
+        users: users.map((u) => ({
+          ...u,
+          id: Number(u.id),
+          is_banned: Boolean(Number(u.is_banned || 0)),
+          deposit_balance: Number(u.deposit_balance || 0),
+          wallet_balance: Number(u.wallet_balance || 0),
+        })),
+        pagination: {
+          page,
+          per_page: perPage,
+          total,
+          total_pages: totalPages,
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load users.' });
+    }
+  });
+
+  app.get('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const userId = Number(req.params.id);
+      const details = await getUserFullDetailsForAdmin(userId);
+      if (!details) return res.status(404).json({ error: 'User not found.' });
+      res.json(details);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load user details.' });
+    }
+  });
+
+  app.get('/api/admin/users/by-phone/:phone', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const mobile = normalizeMobile(req.params.phone || '');
+      if (!mobile) return res.status(400).json({ error: 'Please enter a valid mobile number.' });
+      const user = await getDb().queryOne<{ id: number }>(
+        'SELECT id FROM users WHERE mobile = ?',
+        [mobile],
+      );
+      if (!user) return res.status(404).json({ error: 'No user found with that mobile number.' });
+      const details = await getUserFullDetailsForAdmin(Number(user.id));
+      res.json(details);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to find user.' });
+    }
+  });
+
+  app.post('/api/admin/users/:id/adjust-balance', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const userId = Number(req.params.id);
+      const balanceType = req.body?.balance_type === 'wallet' ? 'wallet' : 'deposit';
+      const direction = req.body?.direction === 'subtract' ? 'subtract' : 'add';
+      const amount = roundMoney(Number(req.body?.amount || 0));
+      const note = String(req.body?.note || '').trim();
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({ error: 'Please enter a valid amount greater than 0.' });
+      }
+
+      const db = getDb();
+      const updated = await db.transaction(async (tx) => {
+        const user = await tx.queryOne<Record<string, any>>('SELECT * FROM users WHERE id = ?', [userId]);
+        if (!user) throw { status: 404, message: 'User not found.' };
+
+        const col = balanceType === 'wallet' ? 'wallet_balance' : 'deposit_balance';
+        const nowStr = toSqlDate();
+
+        if (direction === 'subtract') {
+          const r = await tx.execute(
+            `UPDATE users SET ${col} = ROUND(${col} - ?, 2), updated_at = ? WHERE id = ? AND ${col} >= ?`,
+            [amount, nowStr, userId, amount],
+          );
+          if (r.affectedRows === 0) {
+            throw { status: 400, message: `User has insufficient ${balanceType} balance.` };
+          }
+        } else {
+          await tx.execute(
+            `UPDATE users SET ${col} = ROUND(${col} + ?, 2), updated_at = ? WHERE id = ?`,
+            [amount, nowStr, userId],
+          );
+        }
+
+        await tx.execute(
+          `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'completed', ?)`,
+          [
+            userId,
+            balanceType === 'wallet' ? 'admin_wallet_adj' : 'admin_deposit_adj',
+            direction === 'add' ? 'credit' : 'debit',
+            balanceType,
+            amount,
+            JSON.stringify({ admin_note: note }),
+            note ||
+              `Admin ${balanceType === 'wallet' ? 'wallet' : 'deposit'} balance ${direction === 'add' ? 'added' : 'deducted'}`,
+            nowStr,
+          ],
+        );
+
+        const fresh = await tx.queryOne<Record<string, any>>('SELECT * FROM users WHERE id = ?', [userId]);
+        return sanitizeUser(fresh);
+      });
+
+      res.json({ user: updated, message: 'Balance updated successfully.' });
+    } catch (err: any) {
+      if (err?.status) return res.status(err.status).json({ error: err.message });
+      res.status(500).json({ error: err.message || 'Balance adjustment failed.' });
+    }
+  });
+
+  app.post('/api/admin/users/:id/ban', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const targetId = Number(req.params.id);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        return res.status(400).json({ error: 'Invalid user ID.' });
+      }
+      if (req.realUser?.id === targetId) {
+        return res.status(400).json({ error: 'You cannot ban your own administrator account.' });
+      }
+      const db = getDb();
+      const target = await db.queryOne<Record<string, any>>('SELECT id, role, full_name FROM users WHERE id = ?', [targetId]);
+      if (!target) return res.status(404).json({ error: 'User not found.' });
+      if (target.role === 'admin') {
+        return res.status(400).json({ error: 'Administrator accounts cannot be banned.' });
+      }
+      await db.execute('UPDATE users SET is_banned = 1, updated_at = ? WHERE id = ?', [toSqlDate(), targetId]);
+      // Immediately force logout across all devices/sessions
+      await db.execute('DELETE FROM sessions WHERE user_id = ? AND admin_actor_id IS NULL', [targetId]);
+      res.json({ ok: true, is_banned: true, message: `${target.full_name} has been banned and logged out.` });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not ban user.' });
+    }
+  });
+
+  app.post('/api/admin/users/:id/unban', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const targetId = Number(req.params.id);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        return res.status(400).json({ error: 'Invalid user ID.' });
+      }
+      const db = getDb();
+      const target = await db.queryOne<Record<string, any>>('SELECT id, full_name FROM users WHERE id = ?', [targetId]);
+      if (!target) return res.status(404).json({ error: 'User not found.' });
+      await db.execute('UPDATE users SET is_banned = 0, updated_at = ? WHERE id = ?', [toSqlDate(), targetId]);
+      res.json({ ok: true, is_banned: false, message: `${target.full_name} has been unbanned.` });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not unban user.' });
+    }
+  });
+
+  // Login as User (Admin impersonation)
+  app.post('/api/admin/login-as/:userId', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const targetId = Number(req.params.userId);
+      const db = getDb();
+      const target = await db.queryOne<Record<string, any>>(
+        'SELECT * FROM users WHERE id = ?',
+        [targetId],
+      );
+      if (!target) return res.status(404).json({ error: 'Target user not found.' });
+
+      await db.execute(
+        'UPDATE sessions SET user_id = ?, admin_actor_id = ? WHERE token_hash = ?',
+        [targetId, req.realUser!.id, req.authTokenHash],
+      );
+      res.json({
+        user: sanitizeUser(target),
+        is_impersonating: targetId !== req.realUser!.id,
+        admin_user: req.realUser,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not log in as user.' });
+    }
+  });
+
+  // Admin Deposits
+  app.get('/api/admin/deposits', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const status = String(req.query.status || 'all').trim();
+      const db = getDb();
+      let where = '';
+      const params: any[] = [];
+      if (status !== 'all' && ['pending', 'approved', 'rejected'].includes(status)) {
+        where = 'WHERE d.status = ?';
+        params.push(status);
+      }
+      const rows = await db.query<Record<string, any>>(
+        `SELECT d.*, u.full_name, u.mobile, u.refer_code
+         FROM deposits d
+         LEFT JOIN users u ON u.id = d.user_id
+         ${where}
+         ORDER BY CASE WHEN d.status = 'pending' THEN 0 ELSE 1 END, d.id DESC
+         LIMIT 500`,
+        params,
+      );
+      res.json({ deposits: rows });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load deposits.' });
+    }
+  });
+
+  app.post('/api/admin/deposits/:id/approve', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const depId = Number(req.params.id);
+      const db = getDb();
+      await db.transaction(async (tx) => {
+        const dep = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM deposits WHERE id = ?',
+          [depId],
+        );
+        if (!dep) throw { status: 404, message: 'Deposit request not found.' };
+        if (dep.status !== 'pending') {
+          throw { status: 400, message: `Deposit is already ${dep.status}.` };
+        }
+
+        const nowStr = toSqlDate();
+        const amount = roundMoney(Number(dep.amount));
+
+        await tx.execute(
+          `UPDATE deposits SET status = 'approved', reviewed_at = ? WHERE id = ?`,
+          [nowStr, depId],
+        );
+        await tx.execute(
+          'UPDATE users SET deposit_balance = ROUND(deposit_balance + ?, 2), updated_at = ? WHERE id = ?',
+          [amount, nowStr, dep.user_id],
+        );
+        await tx.execute(
+          `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+           VALUES (?, 'deposit', 'credit', 'deposit', ?, ?, ?, 'completed', ?)`,
+          [
+            dep.user_id,
+            amount,
+            JSON.stringify({ deposit_id: depId, method_name: dep.method_name }),
+            `Approved deposit via ${dep.method_name}`,
+            nowStr,
+          ],
+        );
+
+        // If this user has ALREADY activated a user plan, release 3-level commission on this approved deposit now.
+        await processEligibleReferralCommissions(Number(dep.user_id), tx);
+      });
+      res.json({ ok: true, message: 'Deposit approved and added to user Deposit Balance.' });
+    } catch (err: any) {
+      if (err?.status) return res.status(err.status).json({ error: err.message });
+      res.status(500).json({ error: err.message || 'Could not approve deposit.' });
+    }
+  });
+
+  app.post('/api/admin/deposits/:id/reject', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const depId = Number(req.params.id);
+      const note = String(req.body?.note || '').trim();
+      const db = getDb();
+      const dep = await db.queryOne<Record<string, any>>('SELECT * FROM deposits WHERE id = ?', [depId]);
+      if (!dep) return res.status(404).json({ error: 'Deposit not found.' });
+      if (dep.status !== 'pending') return res.status(400).json({ error: `Deposit is already ${dep.status}.` });
+      await db.execute(
+        `UPDATE deposits SET status = 'rejected', admin_note = ?, reviewed_at = ? WHERE id = ?`,
+        [note || null, toSqlDate(), depId],
+      );
+      res.json({ ok: true, message: 'Deposit marked as rejected.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not reject deposit.' });
+    }
+  });
+
+  // Admin Withdrawals
+  app.get('/api/admin/withdrawals', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const status = String(req.query.status || 'all').trim();
+      const db = getDb();
+      let where = '';
+      const params: any[] = [];
+      if (status !== 'all' && ['pending', 'approved', 'rejected'].includes(status)) {
+        where = 'WHERE w.status = ?';
+        params.push(status);
+      }
+      const rows = await db.query<Record<string, any>>(
+        `SELECT w.*, u.full_name, u.mobile, u.refer_code, pm.logo_url AS method_logo_url
+         FROM withdrawals w
+         LEFT JOIN users u ON u.id = w.user_id
+         LEFT JOIN payment_methods pm ON pm.id = w.method_id
+         ${where}
+         ORDER BY CASE WHEN w.status = 'pending' THEN 0 ELSE 1 END, w.id DESC
+         LIMIT 500`,
+        params,
+      );
+      res.json({ withdrawals: rows });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load withdrawals.' });
+    }
+  });
+
+  app.post('/api/admin/withdrawals/:id/approve', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const wId = Number(req.params.id);
+      const db = getDb();
+      await db.transaction(async (tx) => {
+        const w = await tx.queryOne<Record<string, any>>('SELECT * FROM withdrawals WHERE id = ?', [wId]);
+        if (!w) throw { status: 404, message: 'Withdrawal not found.' };
+        if (w.status !== 'pending') throw { status: 400, message: `Withdrawal is already ${w.status}.` };
+
+        const nowStr = toSqlDate();
+        await tx.execute(
+          `UPDATE withdrawals SET status = 'approved', reviewed_at = ? WHERE id = ?`,
+          [nowStr, wId],
+        );
+        await tx.execute(
+          `UPDATE transactions SET status = 'completed' WHERE user_id = ? AND type = 'withdrawal' AND meta_json LIKE ?`,
+          [w.user_id, `%"withdrawal_id":${wId}%`],
+        );
+      });
+      res.json({ ok: true, message: 'Withdrawal marked as approved / paid.' });
+    } catch (err: any) {
+      if (err?.status) return res.status(err.status).json({ error: err.message });
+      res.status(500).json({ error: err.message || 'Could not approve withdrawal.' });
+    }
+  });
+
+  app.post('/api/admin/withdrawals/:id/reject', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const wId = Number(req.params.id);
+      const note = String(req.body?.note || '').trim();
+      const db = getDb();
+      await db.transaction(async (tx) => {
+        const w = await tx.queryOne<Record<string, any>>('SELECT * FROM withdrawals WHERE id = ?', [wId]);
+        if (!w) throw { status: 404, message: 'Withdrawal not found.' };
+        if (w.status !== 'pending') throw { status: 400, message: `Withdrawal is already ${w.status}.` };
+
+        const nowStr = toSqlDate();
+        const refundAmount = roundMoney(Number(w.requested_amount));
+
+        await tx.execute(
+          `UPDATE withdrawals SET status = 'rejected', admin_note = ?, reviewed_at = ? WHERE id = ?`,
+          [note || null, nowStr, wId],
+        );
+        await tx.execute(
+          'UPDATE users SET wallet_balance = ROUND(wallet_balance + ?, 2), updated_at = ? WHERE id = ?',
+          [refundAmount, nowStr, w.user_id],
+        );
+        await tx.execute(
+          `UPDATE transactions SET status = 'rejected' WHERE user_id = ? AND type = 'withdrawal' AND meta_json LIKE ?`,
+          [w.user_id, `%"withdrawal_id":${wId}%`],
+        );
+        await tx.execute(
+          `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+           VALUES (?, 'withdrawal_refund', 'credit', 'wallet', ?, ?, ?, 'completed', ?)`,
+          [
+            w.user_id,
+            refundAmount,
+            JSON.stringify({ withdrawal_id: wId, admin_note: note }),
+            `Withdrawal rejected — refunded to Wallet Balance`,
+            nowStr,
+          ],
+        );
+      });
+      res.json({ ok: true, message: 'Withdrawal rejected and refunded to user Wallet Balance.' });
+    } catch (err: any) {
+      if (err?.status) return res.status(err.status).json({ error: err.message });
+      res.status(500).json({ error: err.message || 'Could not reject withdrawal.' });
+    }
+  });
+
+  // Admin Plans CRUD
+  app.get('/api/admin/plans', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const plans = await getDb().query<Record<string, any>>('SELECT * FROM plans ORDER BY id DESC');
+      res.json({ plans });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load plans.' });
+    }
+  });
+
+  app.post('/api/admin/plans', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const name = String(req.body?.name || '').trim();
+      const imageUrl = String(req.body?.image_url || '').trim();
+      const price = roundMoney(Number(req.body?.price || 0));
+      const dailyEarning = roundMoney(Number(req.body?.daily_earning || 0));
+      const durationDays = Math.floor(Number(req.body?.duration_days || 0));
+      const firstEarningType = req.body?.first_earning_type === 'instant' ? 'instant' : 'after_24h';
+      const isActive = req.body?.is_active === false ? 0 : 1;
+
+      if (!name) return res.status(400).json({ error: 'Plan name is required.' });
+      if (price <= 0) return res.status(400).json({ error: 'Plan price must be greater than 0.' });
+      if (dailyEarning <= 0) return res.status(400).json({ error: 'Daily earning must be greater than 0.' });
+      if (durationDays < 1) return res.status(400).json({ error: 'Duration days must be at least 1.' });
+
+      const totalReturn = roundMoney(dailyEarning * durationDays);
+      const result = await getDb().execute(
+        `INSERT INTO plans (name, image_url, price, daily_earning, duration_days, total_return, first_earning_type, is_active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          name,
+          isSafeImageUrl(imageUrl) ? imageUrl : null,
+          price,
+          dailyEarning,
+          durationDays,
+          totalReturn,
+          firstEarningType,
+          isActive,
+          toSqlDate(),
+        ],
+      );
+      res.status(201).json({ id: result.insertId, message: 'Investment plan created.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not create plan.' });
+    }
+  });
+
+  app.put('/api/admin/plans/:id', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const planId = Number(req.params.id);
+      const name = String(req.body?.name || '').trim();
+      const imageUrl = String(req.body?.image_url || '').trim();
+      const price = roundMoney(Number(req.body?.price || 0));
+      const dailyEarning = roundMoney(Number(req.body?.daily_earning || 0));
+      const durationDays = Math.floor(Number(req.body?.duration_days || 0));
+      const firstEarningType = req.body?.first_earning_type === 'instant' ? 'instant' : 'after_24h';
+      const isActive = req.body?.is_active ? 1 : 0;
+
+      if (!name || price <= 0 || dailyEarning <= 0 || durationDays < 1) {
+        return res.status(400).json({ error: 'Please fill all plan fields with valid positive values.' });
+      }
+      const totalReturn = roundMoney(dailyEarning * durationDays);
+      await getDb().execute(
+        `UPDATE plans
+         SET name = ?, image_url = ?, price = ?, daily_earning = ?, duration_days = ?, total_return = ?, first_earning_type = ?, is_active = ?
+         WHERE id = ?`,
+        [
+          name,
+          isSafeImageUrl(imageUrl) ? imageUrl : null,
+          price,
+          dailyEarning,
+          durationDays,
+          totalReturn,
+          firstEarningType,
+          isActive,
+          planId,
+        ],
+      );
+      res.json({ ok: true, message: 'Plan updated successfully.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not update plan.' });
+    }
+  });
+
+  app.delete('/api/admin/plans/:id', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      await getDb().execute('DELETE FROM plans WHERE id = ?', [Number(req.params.id)]);
+      res.json({ ok: true, message: 'Plan deleted.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not delete plan.' });
+    }
+  });
+
+  // Admin Team Leader Plan (ZERO upline commission, does NOT require deposit balance)
+  app.post('/api/admin/team-leader-plan', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const mobile = normalizeMobile(req.body?.mobile || '');
+      const planId = Number(req.body?.plan_id || 0);
+      if (!mobile || !planId) {
+        return res.status(400).json({ error: 'User phone number and plan selection are required.' });
+      }
+
+      const db = getDb();
+      const result = await db.transaction(async (tx) => {
+        const user = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM users WHERE mobile = ?',
+          [mobile],
+        );
+        if (!user) throw { status: 404, message: 'No user found with that phone number.' };
+
+        const plan = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM plans WHERE id = ?',
+          [planId],
+        );
+        if (!plan) throw { status: 404, message: 'Selected plan not found.' };
+
+        const now = new Date();
+        const nowStr = toSqlDate(now);
+        const dailyEarning = roundMoney(Number(plan.daily_earning));
+        const durationDays = Number(plan.duration_days);
+        const totalReturn = roundMoney(dailyEarning * durationDays);
+        const price = roundMoney(Number(plan.price));
+        const isInstant = plan.first_earning_type === 'instant';
+
+        let daysPaid = 0;
+        let totalEarned = 0;
+        let status = 'active';
+        let nextEarningAt: string | null = toSqlDate(new Date(now.getTime() + 24 * 60 * 60 * 1000));
+        let completedAt: string | null = null;
+
+        if (isInstant) {
+          daysPaid = 1;
+          totalEarned = dailyEarning;
+          if (durationDays <= 1) {
+            status = 'completed';
+            nextEarningAt = null;
+            completedAt = nowStr;
+          }
+        }
+
+        const upRes = await tx.execute(
+          `INSERT INTO user_plans
+            (user_id, plan_id, plan_name, plan_image_url, price, daily_earning, duration_days, total_return, first_earning_type, days_paid, total_earned, activation_source, status, started_at, next_earning_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'team_leader', ?, ?, ?, ?)`,
+          [
+            user.id,
+            planId,
+            plan.name,
+            plan.image_url || null,
+            price,
+            dailyEarning,
+            durationDays,
+            totalReturn,
+            plan.first_earning_type,
+            daysPaid,
+            totalEarned,
+            status,
+            nowStr,
+            nextEarningAt,
+            completedAt,
+          ],
+        );
+
+        await tx.execute(
+          `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+           VALUES (?, 'team_leader_plan', 'credit', 'deposit', ?, ?, ?, 'completed', ?)`,
+          [
+            user.id,
+            0,
+            JSON.stringify({
+              user_plan_id: upRes.insertId,
+              plan_id: planId,
+              plan_name: plan.name,
+              plan_price: price,
+              source: 'team_leader',
+              upline_commission: 0,
+            }),
+            `Admin-activated Team Leader Plan: ${plan.name} (no upline commission)`,
+            nowStr,
+          ],
+        );
+
+        if (isInstant) {
+          await tx.execute(
+            'UPDATE users SET wallet_balance = ROUND(wallet_balance + ?, 2), updated_at = ? WHERE id = ?',
+            [dailyEarning, nowStr, user.id],
+          );
+          await tx.execute(
+            `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+             VALUES (?, 'plan_earning', 'credit', 'wallet', ?, ?, ?, 'completed', ?)`,
+            [
+              user.id,
+              dailyEarning,
+              JSON.stringify({
+                user_plan_id: upRes.insertId,
+                plan_name: plan.name,
+                day_number: 1,
+                duration_days: durationDays,
+                instant: true,
+                source: 'team_leader',
+              }),
+              `Instant first earning (1/${durationDays}) — ${plan.name} (Team Leader Plan)`,
+              nowStr,
+            ],
+          );
+        }
+
+        // INTENTIONALLY NO call to processEligibleReferralCommissions! Zero upline commission.
+        return {
+          user_plan_id: upRes.insertId,
+          message: `${plan.name} activated for ${user.full_name} via Team Leader Plan. Zero upline commission paid.`,
+        };
+      });
+
+      res.status(201).json(result);
+    } catch (err: any) {
+      if (err?.status) return res.status(err.status).json({ error: err.message });
+      res.status(500).json({ error: err.message || 'Could not activate Team Leader Plan.' });
+    }
+  });
+
+  // Admin Promo Codes CRUD
+  app.get('/api/admin/promo-codes', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const codes = await getDb().query<Record<string, any>>(
+        'SELECT * FROM promo_codes ORDER BY id DESC',
+      );
+      res.json({ promo_codes: codes });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load promo codes.' });
+    }
+  });
+
+  app.post('/api/admin/promo-codes', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const code = String(req.body?.code || '').trim().toUpperCase();
+      const rewardAmount = roundMoney(Number(req.body?.reward_amount || 0));
+      const expiresAtRaw = String(req.body?.expires_at || '').trim();
+      const maxUses = Math.max(1, Math.floor(Number(req.body?.max_uses || 100)));
+      const oneTimePerUser = req.body?.one_time_per_user === false ? 0 : 1;
+      const isActive = req.body?.is_active === false ? 0 : 1;
+
+      if (!code || code.length < 3) return res.status(400).json({ error: 'Promo code must be at least 3 characters.' });
+      if (rewardAmount <= 0) return res.status(400).json({ error: 'Reward amount must be greater than 0.' });
+
+      let expiresAt: string | null = null;
+      if (expiresAtRaw) {
+        const d = new Date(expiresAtRaw);
+        if (!Number.isNaN(d.getTime())) expiresAt = toSqlDate(d);
+      }
+
+      const result = await getDb().execute(
+        `INSERT INTO promo_codes (code, reward_amount, expires_at, max_uses, used_count, one_time_per_user, is_active, created_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+        [code, rewardAmount, expiresAt, maxUses, oneTimePerUser, isActive, toSqlDate()],
+      );
+      res.status(201).json({ id: result.insertId, message: 'Promo code created.' });
+    } catch (err: any) {
+      if (String(err?.message || '').toLowerCase().includes('unique') || err?.code === 'ER_DUP_ENTRY') {
+        return res.status(409).json({ error: 'That promo code already exists.' });
+      }
+      res.status(500).json({ error: err.message || 'Could not create promo code.' });
+    }
+  });
+
+  app.put('/api/admin/promo-codes/:id', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const code = String(req.body?.code || '').trim().toUpperCase();
+      const rewardAmount = roundMoney(Number(req.body?.reward_amount || 0));
+      const expiresAtRaw = String(req.body?.expires_at || '').trim();
+      const maxUses = Math.max(1, Math.floor(Number(req.body?.max_uses || 100)));
+      const oneTimePerUser = req.body?.one_time_per_user ? 1 : 0;
+      const isActive = req.body?.is_active ? 1 : 0;
+
+      if (!code || rewardAmount <= 0) return res.status(400).json({ error: 'Invalid promo code details.' });
+
+      let expiresAt: string | null = null;
+      if (expiresAtRaw) {
+        const d = new Date(expiresAtRaw);
+        if (!Number.isNaN(d.getTime())) expiresAt = toSqlDate(d);
+      }
+
+      await getDb().execute(
+        `UPDATE promo_codes SET code = ?, reward_amount = ?, expires_at = ?, max_uses = ?, one_time_per_user = ?, is_active = ?
+         WHERE id = ?`,
+        [code, rewardAmount, expiresAt, maxUses, oneTimePerUser, isActive, id],
+      );
+      res.json({ ok: true, message: 'Promo code updated.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not update promo code.' });
+    }
+  });
+
+  app.delete('/api/admin/promo-codes/:id', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      await getDb().execute('DELETE FROM promo_codes WHERE id = ?', [Number(req.params.id)]);
+      res.json({ ok: true, message: 'Promo code deleted.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not delete promo code.' });
+    }
+  });
+
+  // Admin Settings & Separate Payment Methods
+  app.get('/api/admin/settings', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const settings = await getAllSettings();
+      const methods = await getDb().query<Record<string, any>>(
+        'SELECT * FROM payment_methods ORDER BY type ASC, id ASC',
+      );
+      res.json({
+        settings,
+        deposit_methods: methods.filter((m) => m.type === 'deposit'),
+        withdrawal_methods: methods.filter((m) => m.type === 'withdrawal'),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load settings.' });
+    }
+  });
+
+  app.put('/api/admin/settings', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const allowed = [
+        'site_name',
+        'site_logo_url',
+        'imgbb_api_key',
+        'quick_amounts',
+        'withdrawal_rules',
+        'withdrawal_tax_percent',
+        'min_withdrawal',
+        'referral_l1_percent',
+        'referral_l2_percent',
+        'referral_l3_percent',
+        'support_info',
+        'free_reward_amount',
+        'whatsapp_channel_url',
+        'certificate_1_url',
+        'certificate_2_url',
+      ];
+      for (const key of allowed) {
+        if (req.body && key in req.body) {
+          const val = String(req.body[key] ?? '').trim();
+          if (
+            (key === 'site_logo_url' || key === 'certificate_1_url' || key === 'certificate_2_url') &&
+            val &&
+            !isSafeImageUrl(val)
+          ) {
+            return res.status(400).json({ error: `Invalid image URL for ${key}.` });
+          }
+          if (key === 'whatsapp_channel_url') {
+            if (!val) {
+              await setSetting(key, '');
+              continue;
+            }
+            const normalized = safeExternalUrl(val);
+            if (!normalized) {
+              return res.status(400).json({ error: 'Please enter a valid WhatsApp Channel URL (e.g. https://whatsapp.com/channel/...).' });
+            }
+            await setSetting(key, normalized);
+            continue;
+          }
+          if (key === 'free_reward_amount') {
+            const num = Number(val);
+            if (!Number.isFinite(num) || num < 0) {
+              return res.status(400).json({ error: 'Free reward amount must be 0 or greater.' });
+            }
+            await setSetting(key, String(Math.round(num * 100) / 100));
+            continue;
+          }
+          await setSetting(key, val);
+        }
+      }
+      res.json({ ok: true, message: 'Settings saved successfully.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not save settings.' });
+    }
+  });
+
+  // =====================================================================
+  // WHATSAPP CHANNEL FREE PKR REWARD ROUTES (ONE-TIME PER ACCOUNT)
+  // =====================================================================
+  app.get('/api/whatsapp-reward/my', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const s = await getAllSettings(db);
+      const latest = await db.queryOne<Record<string, any>>(
+        `SELECT * FROM whatsapp_rewards WHERE user_id = ? ORDER BY id DESC LIMIT 1`,
+        [req.currentUser!.id],
+      );
+      const approved = await db.queryOne<Record<string, any>>(
+        `SELECT * FROM whatsapp_rewards WHERE user_id = ? AND status = 'approved' LIMIT 1`,
+        [req.currentUser!.id],
+      );
+      res.json({
+        reward_amount: Math.max(0, Number(s.free_reward_amount || 50)),
+        whatsapp_channel_url: safeExternalUrl(s.whatsapp_channel_url),
+        claimed: Boolean(approved),
+        submission: approved || latest || null,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load reward status.' });
+    }
+  });
+
+  app.post('/api/whatsapp-reward/submit', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const screenshotUrl = String(req.body?.screenshot_url || '').trim();
+      if (!screenshotUrl || !isSafeImageUrl(screenshotUrl)) {
+        return res.status(400).json({ error: 'Please upload a valid screenshot image.' });
+      }
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const existing = await db.queryOne<Record<string, any>>(
+        `SELECT id, status FROM whatsapp_rewards WHERE user_id = ? AND status IN ('pending', 'approved') LIMIT 1`,
+        [userId],
+      );
+      if (existing) {
+        return res.status(400).json({
+          error:
+            existing.status === 'approved'
+              ? 'You have already claimed this one-time reward.'
+              : 'Your screenshot is already submitted and waiting for admin approval.',
+        });
+      }
+      const s = await getAllSettings(db);
+      const rewardAmount = Math.max(0, roundMoney(Number(s.free_reward_amount || 50)));
+      const now = toSqlDate();
+      const ins = await db.execute(
+        `INSERT INTO whatsapp_rewards (user_id, screenshot_url, reward_amount, status, created_at)
+         VALUES (?, ?, ?, 'pending', ?)`,
+        [userId, screenshotUrl, rewardAmount, now],
+      );
+      const created = await db.queryOne<Record<string, any>>(
+        'SELECT * FROM whatsapp_rewards WHERE id = ?',
+        [ins.insertId],
+      );
+      res.json({
+        ok: true,
+        message: 'Screenshot submitted! Waiting for admin approval.',
+        submission: created,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not submit screenshot.' });
+    }
+  });
+
+  app.get('/api/admin/whatsapp-rewards', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const status = String(req.query.status || 'pending').toLowerCase();
+      const db = getDb();
+      let sql = `
+        SELECT wr.*, u.full_name, u.mobile, u.refer_code
+        FROM whatsapp_rewards wr
+        JOIN users u ON u.id = wr.user_id
+      `;
+      const params: any[] = [];
+      if (['pending', 'approved', 'rejected'].includes(status)) {
+        sql += ' WHERE wr.status = ?';
+        params.push(status);
+      }
+      sql += ' ORDER BY wr.id DESC LIMIT 200';
+      const rows = await db.query<Record<string, any>>(sql, params);
+      res.json({ rewards: rows });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load WhatsApp screenshots.' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp-rewards/:id/approve', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const id = Math.floor(Number(req.params.id));
+      if (!Number.isFinite(id) || id <= 0) {
+        return res.status(400).json({ error: 'Invalid submission ID.' });
+      }
+      const db = getDb();
+      const result = await db.transaction(async (tx) => {
+        const row = await tx.queryOne<Record<string, any>>(
+          'SELECT * FROM whatsapp_rewards WHERE id = ?',
+          [id],
+        );
+        if (!row) {
+          throw Object.assign(new Error('Submission not found.'), { statusCode: 404 });
+        }
+        if (row.status !== 'pending') {
+          throw Object.assign(new Error('This submission has already been reviewed.'), { statusCode: 400 });
+        }
+        const alreadyApproved = await tx.queryOne<{ id: number }>(
+          `SELECT id FROM whatsapp_rewards WHERE user_id = ? AND status = 'approved' LIMIT 1`,
+          [row.user_id],
+        );
+        if (alreadyApproved) {
+          throw Object.assign(new Error('This user has already claimed the one-time reward.'), { statusCode: 400 });
+        }
+        const rewardAmount = roundMoney(Number(row.reward_amount || 0));
+        const now = toSqlDate();
+        await tx.execute(
+          `UPDATE whatsapp_rewards SET status = 'approved', reviewed_at = ?, admin_note = NULL WHERE id = ?`,
+          [now, id],
+        );
+        if (rewardAmount > 0) {
+          await tx.execute(
+            'UPDATE users SET wallet_balance = wallet_balance + ?, updated_at = ? WHERE id = ?',
+            [rewardAmount, now, row.user_id],
+          );
+          await tx.execute(
+            `INSERT INTO transactions (user_id, type, direction, balance_type, amount, description, status, created_at)
+             VALUES (?, 'whatsapp_reward', 'credit', 'wallet', ?, ?, 'completed', ?)`,
+            [row.user_id, rewardAmount, 'WhatsApp Channel Follow Free PKR Reward', now],
+          );
+        }
+        return { rewardAmount };
+      });
+      res.json({ ok: true, message: `Approved! Rs ${result.rewardAmount} credited to user wallet.` });
+    } catch (err: any) {
+      res.status(err.statusCode || 500).json({ error: err.message || 'Approval failed.' });
+    }
+  });
+
+  app.post('/api/admin/whatsapp-rewards/:id/reject', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const id = Math.floor(Number(req.params.id));
+      const note = String(req.body?.admin_note ?? req.body?.note ?? '').trim().slice(0, 240);
+      const db = getDb();
+      const row = await db.queryOne<Record<string, any>>(
+        'SELECT id, status FROM whatsapp_rewards WHERE id = ?',
+        [id],
+      );
+      if (!row) return res.status(404).json({ error: 'Submission not found.' });
+      if (row.status !== 'pending') {
+        return res.status(400).json({ error: 'Submission already reviewed.' });
+      }
+      await db.execute(
+        `UPDATE whatsapp_rewards SET status = 'rejected', admin_note = ?, reviewed_at = ? WHERE id = ?`,
+        [note || null, toSqlDate(), id],
+      );
+      res.json({ ok: true, message: 'Submission rejected.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Rejection failed.' });
+    }
+  });
+
+  app.get('/api/admin/payment-methods', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const methods = await getDb().query<Record<string, any>>(
+        'SELECT * FROM payment_methods ORDER BY type ASC, id ASC',
+      );
+      res.json({
+        deposit_methods: methods.filter((m) => m.type === 'deposit'),
+        withdrawal_methods: methods.filter((m) => m.type === 'withdrawal'),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load payment methods.' });
+    }
+  });
+
+  app.post('/api/admin/payment-methods', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const type = req.body?.type === 'withdrawal' ? 'withdrawal' : 'deposit';
+      const name = String(req.body?.name || '').trim();
+      const accountNumber = String(req.body?.account_number || '').trim();
+      const accountHolderName = String(req.body?.account_holder_name || '').trim();
+      const logoUrl = String(req.body?.logo_url || '').trim();
+      const isActive = req.body?.is_active === false ? 0 : 1;
+
+      if (!name) return res.status(400).json({ error: 'Method name is required.' });
+      if (type === 'deposit' && !accountNumber) {
+        return res.status(400).json({ error: 'Deposit method account number is required.' });
+      }
+
+      const result = await getDb().execute(
+        `INSERT INTO payment_methods (type, name, account_number, account_holder_name, logo_url, is_active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          type,
+          name,
+          type === 'deposit' ? accountNumber : null,
+          type === 'deposit' && accountHolderName ? accountHolderName : null,
+          isSafeImageUrl(logoUrl) ? logoUrl : null,
+          isActive,
+          toSqlDate(),
+        ],
+      );
+      res.status(201).json({ id: result.insertId, message: `${type === 'deposit' ? 'Deposit' : 'Withdrawal'} method added.` });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not add payment method.' });
+    }
+  });
+
+  app.put('/api/admin/payment-methods/:id', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const name = String(req.body?.name || '').trim();
+      const accountNumber = String(req.body?.account_number || '').trim();
+      const accountHolderName = String(req.body?.account_holder_name || '').trim();
+      const logoUrl = String(req.body?.logo_url || '').trim();
+      const isActive = req.body?.is_active ? 1 : 0;
+
+      const existing = await getDb().queryOne<Record<string, any>>(
+        'SELECT type FROM payment_methods WHERE id = ?',
+        [id],
+      );
+      if (!existing) return res.status(404).json({ error: 'Payment method not found.' });
+      if (!name) return res.status(400).json({ error: 'Method name is required.' });
+
+      await getDb().execute(
+        `UPDATE payment_methods
+         SET name = ?, account_number = ?, account_holder_name = ?, logo_url = ?, is_active = ?
+         WHERE id = ?`,
+        [
+          name,
+          existing.type === 'deposit' ? accountNumber : null,
+          existing.type === 'deposit' && accountHolderName ? accountHolderName : null,
+          isSafeImageUrl(logoUrl) ? logoUrl : null,
+          isActive,
+          id,
+        ],
+      );
+      res.json({ ok: true, message: 'Method updated.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not update payment method.' });
+    }
+  });
+
+  app.delete('/api/admin/payment-methods/:id', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      await getDb().execute('DELETE FROM payment_methods WHERE id = ?', [Number(req.params.id)]);
+      res.json({ ok: true, message: 'Method deleted.' });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not delete payment method.' });
+    }
+  });
+
+  // Return JSON 404 for unknown API paths
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Vite dev server or production static files
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`[HOOR-2027] Server running on http://localhost:${port}`);
+  });
+}
+
+function safeJsonParse(str: string): Record<string, any> | null {
+  try {
+    return JSON.parse(str);
+  } catch {
+    return null;
+  }
+}
+
+startServer().catch((err) => {
+  console.error('[HOOR-2027] Fatal startup error:', err);
+  process.exit(1);
+});

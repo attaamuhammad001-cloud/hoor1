@@ -1,0 +1,6 @@
+{
+  "name": "HOOR-2027",
+  "description": "HOOR-2027 premium investment platform featuring PKR deposit and wallet balances, tiered investment plans, 3-level referrals, promo rewards, and full administrative accounting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
