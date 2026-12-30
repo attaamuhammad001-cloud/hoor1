@@ -7,6 +7,7 @@ import {
   CheckCheck,
   CircleDot,
   Eye,
+  Heart,
   ImagePlus,
   Loader2,
   LogIn,
@@ -19,20 +20,16 @@ import {
   ShieldCheck,
   Trash2,
   Type,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import { api, HOOR_LOGO_PATH, uploadChatPhoto } from '../../lib/api';
 import {
-  isChatMuted,
   playChatBlockedSound,
   playChatReactSound,
   playChatReceiveSound,
   playChatSendSound,
   playChatStatusSound,
   playChatTickSound,
-  setChatMuted,
 } from '../../lib/chatSounds';
 import { useChatSocket } from '../../lib/useChatSocket';
 import type { ChatWsEvent } from '../../lib/useChatSocket';
@@ -121,7 +118,6 @@ export function AdminLiveChatTab({
   const [statusViewerIdx, setStatusViewerIdx] = useState(0);
 
   const [busyAction, setBusyAction] = useState<'ban' | 'chat-block' | 'login-as' | null>(null);
-  const [muted, setMuted] = useState(() => isChatMuted());
 
   const listEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -386,13 +382,6 @@ export function AdminLiveChatTab({
     onEvent: handleWsEvent,
   });
 
-  const handleToggleMute = () => {
-    const next = !muted;
-    setMuted(next);
-    setChatMuted(next);
-    if (!next) playChatTickSound();
-  };
-
   const handlePickPhoto = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -475,7 +464,7 @@ export function AdminLiveChatTab({
         }),
       });
       playChatStatusSound();
-      notify('WhatsApp Status posted to all users!', 'success');
+      notify('Status posted to all users!', 'success');
       clearStatusComposer();
       setStatusComposerOpen(false);
       await loadStatuses();
@@ -677,7 +666,7 @@ export function AdminLiveChatTab({
                 />
                 <div className="min-w-0">
                   <h2 className="truncate text-base font-extrabold tracking-tight">
-                    WhatsApp Support
+                    Live Support Console
                   </h2>
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-100">
                     <span
@@ -690,29 +679,18 @@ export function AdminLiveChatTab({
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  data-no-morph="true"
-                  onClick={() => {
-                    setSidebarTab('status');
-                    setStatusComposerOpen(true);
-                  }}
-                  title="Post new WhatsApp status"
-                  className="flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
-                >
-                  <Plus className="h-4.5 w-4.5" />
-                </button>
-                <button
-                  type="button"
-                  data-no-morph="true"
-                  onClick={handleToggleMute}
-                  aria-label={muted ? 'Unmute sounds' : 'Mute sounds'}
-                  className="flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
-                >
-                  {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-                </button>
-              </div>
+              <button
+                type="button"
+                data-no-morph="true"
+                onClick={() => {
+                  setSidebarTab('status');
+                  setStatusComposerOpen(true);
+                }}
+                title="Post new status"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
+              >
+                <Plus className="h-4.5 w-4.5" />
+              </button>
             </div>
 
             {/* 3 WhatsApp Tabs: Chats | Status | Blocked */}
@@ -1020,7 +998,11 @@ export function AdminLiveChatTab({
                           <div className="mt-0.5 flex items-center gap-2 text-[11px] font-semibold text-[#54656F]">
                             <span className="inline-flex items-center gap-1 text-[#008069]">
                               <Eye className="h-3 w-3" />
-                              {st.views_count || 0} views
+                              {st.views_count || 0}
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-rose-600">
+                              <Heart className="h-3 w-3 fill-rose-500 text-rose-500" />
+                              {st.likes_count || 0}
                             </span>
                             <span>·</span>
                             <span>{formatWhatsAppTime(st.created_at)}</span>
@@ -1200,23 +1182,23 @@ export function AdminLiveChatTab({
 
         {/* RIGHT CONVERSATION CONSOLE */}
         <section
-          className={`relative flex min-h-0 flex-col bg-[#EFEAE2] ${
+          className={`hoor-chat-doodle relative flex min-h-0 flex-col ${
             !selectedUserId ? 'hidden lg:flex' : 'flex'
           }`}
         >
           {!selectedUserId || !selectedUser ? (
-            <div className="flex flex-1 flex-col items-center justify-center bg-[#F0F2F5] p-8 text-center">
+            <div className="flex flex-1 flex-col items-center justify-center bg-[#F0F2F5]/95 p-8 text-center">
               <div className="mb-4 flex h-20 w-20 items-center justify-center rounded-full bg-[#E7FCEB] text-[#008069] shadow-sm">
                 <MessageCircle className="h-10 w-10" />
               </div>
-              <p className="text-lg font-extrabold text-[#111B21]">HOOR-2027 WhatsApp Support</p>
+              <p className="text-lg font-extrabold text-[#111B21]">HOOR-2027 Live Support</p>
               <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-[#54656F]">
                 Select any user chat from the left list — every new chat automatically rises to the top. Post updates in the Status tab for all users!
               </p>
             </div>
           ) : (
             <>
-              {/* WhatsApp Conversation Top Header */}
+              {/* Conversation Top Header */}
               <div className="relative z-10 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-black/10 bg-[#F0F2F5] px-3.5 py-2.5 sm:px-4">
                 <div className="flex min-w-0 items-center gap-2.5">
                   <button
@@ -1325,18 +1307,6 @@ export function AdminLiveChatTab({
                   </button>
                 </div>
               </div>
-
-              {/* Subtle WhatsApp Wallpaper Overlay */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 opacity-[0.06]"
-                style={{
-                  backgroundImage:
-                    'radial-gradient(#075E54 1px, transparent 1px), radial-gradient(#008069 1px, transparent 1px)',
-                  backgroundSize: '28px 28px',
-                  backgroundPosition: '0 0, 14px 14px',
-                }}
-              />
 
               {/* Scrollable Messages Stream */}
               <div className="relative z-10 min-h-0 flex-1 space-y-2.5 overflow-y-auto p-4">

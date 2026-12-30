@@ -33,6 +33,7 @@ import {
   DepositHistoryPage,
   MyPlansPage,
   PromoCodePage,
+  SupportPage,
   TransactionHistoryPage,
   WithdrawalHistoryPage,
 } from './pages/HistoryPages';
@@ -301,10 +302,10 @@ export default function App() {
         onStatusChange={setRewardStatus}
       />
 
-      {route !== 'admin' && route !== 'support' && (
+      {route !== 'admin' && route !== 'live-chat' && (
         <LiveChatLauncher
           user={user}
-          onOpenFullChat={() => handleNavigate('support')}
+          onOpenFullChat={() => handleNavigate('live-chat')}
           onUserUpdate={setUser}
           notify={notify}
         />
@@ -402,6 +403,13 @@ export default function App() {
               />
             )}
             {route === 'support' && (
+              <SupportPage
+                settings={settings}
+                onNavigate={handleNavigate}
+                onOpenLiveChat={() => handleNavigate('live-chat')}
+              />
+            )}
+            {route === 'live-chat' && (
               <LiveChatPage
                 user={user}
                 settings={settings}
@@ -424,7 +432,7 @@ export default function App() {
       </main>
 
       {/* Animated Floating Glass Bottom Navigation Dock (visible on all screens when not in Admin or Full-Page Chat) */}
-      {route !== 'admin' && route !== 'support' && (
+      {route !== 'admin' && route !== 'live-chat' && (
         <div className="pointer-events-none fixed bottom-0 left-0 right-0 z-30 px-2 pb-[max(0.65rem,env(safe-area-inset-bottom))]">
           <motion.nav
             initial={{ y: 28, opacity: 0 }}
@@ -440,7 +448,7 @@ export default function App() {
               const active =
                 route === item.route ||
                 (item.route === 'more' &&
-                  ['tx-history', 'deposit-history', 'withdraw-history', 'promo', 'my-plans', 'bind-account', 'support'].includes(route));
+                  ['tx-history', 'deposit-history', 'withdraw-history', 'promo', 'my-plans', 'bind-account', 'support', 'live-chat'].includes(route));
 
               if (item.center) {
                 return (

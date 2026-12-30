@@ -2385,8 +2385,43 @@ async function startServer() {
       }
     }
 
+    const replyStatusIds = Array.from(
+      new Set(
+        rows
+          .map((r) => (r.reply_status_id ? Number(r.reply_status_id) : 0))
+          .filter((n) => Number.isInteger(n) && n > 0),
+      ),
+    );
+    const replyStatusMap = new Map<
+      number,
+      {
+        id: number;
+        media_type: 'image' | 'text';
+        image_url: string | null;
+        caption: string;
+        bg_color: string | null;
+      }
+    >();
+    if (replyStatusIds.length > 0) {
+      const phS = replyStatusIds.map(() => '?').join(',');
+      const statusRows = await db.query<Record<string, any>>(
+        `SELECT id, media_type, image_url, caption, bg_color FROM chat_statuses WHERE id IN (${phS})`,
+        replyStatusIds,
+      );
+      for (const sr of statusRows) {
+        replyStatusMap.set(Number(sr.id), {
+          id: Number(sr.id),
+          media_type: sr.media_type === 'text' ? 'text' : 'image',
+          image_url: sr.image_url ? String(sr.image_url) : null,
+          caption: String(sr.caption || ''),
+          bg_color: sr.bg_color ? String(sr.bg_color) : null,
+        });
+      }
+    }
+
     return rows.map((r) => {
       const replyId = r.reply_to_id ? Number(r.reply_to_id) : null;
+      const replyStatusId = r.reply_status_id ? Number(r.reply_status_id) : null;
       return {
         id: Number(r.id),
         conversation_user_id: Number(r.conversation_user_id),
@@ -2397,6 +2432,8 @@ async function startServer() {
         reactions: parseReactionsJson(r.reactions_json),
         reply_to_id: replyId,
         reply_to: replyId ? replyMap.get(replyId) || null : null,
+        reply_status_id: replyStatusId,
+        reply_status: replyStatusId ? replyStatusMap.get(replyStatusId) || null : null,
         is_read_by_admin: Boolean(Number(r.is_read_by_admin || 0)),
         is_read_by_user: Boolean(Number(r.is_read_by_user || 0)),
         created_at: String(r.created_at || ''),
@@ -2596,11 +2633,21 @@ async function startServer() {
         if (parent) replyToId = parent.id;
       }
 
+      let replyStatusId: number | null = null;
+      const rawReplyStatusId = Number(req.body?.reply_status_id || 0);
+      if (Number.isInteger(rawReplyStatusId) && rawReplyStatusId > 0) {
+        const stRow = await db.queryOne<{ id: number }>(
+          'SELECT id FROM chat_statuses WHERE id = ?',
+          [rawReplyStatusId],
+        );
+        if (stRow) replyStatusId = stRow.id;
+      }
+
       const nowStr = toSqlDate();
       const ins = await db.execute(
-        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, reply_to_id, is_read_by_admin, is_read_by_user, created_at)
-         VALUES (?, ?, 'user', ?, ?, NULL, ?, 0, 1, ?)`,
-        [userId, userId, text, rawImageUrl || null, replyToId, nowStr],
+        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, reply_to_id, reply_status_id, is_read_by_admin, is_read_by_user, created_at)
+         VALUES (?, ?, 'user', ?, ?, NULL, ?, ?, 0, 1, ?)`,
+        [userId, userId, text, rawImageUrl || null, replyToId, replyStatusId, nowStr],
       );
       const row = await db.queryOne<Record<string, any>>('SELECT * FROM chat_messages WHERE id = ?', [ins.insertId]);
       const [dto] = await hydrateChatMessages(db, [row!]);
@@ -2670,19 +2717,24 @@ async function startServer() {
     }
   });
 
-  // WHATSAPP-STYLE ADMIN STATUSES (USER VIEW + ADMIN MANAGE)
+  // ADMIN STATUSES (USER VIEW + LIKE + REPLY + ADMIN MANAGE)
   app.get('/api/chat/statuses', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const db = getDb();
       const userId = req.currentUser!.id;
       const nowStr = toSqlDate();
       const rows = await db.query<Record<string, any>>(
-        `SELECT s.*, v.id AS view_row_id
+        `SELECT s.*,
+           MAX(CASE WHEN v.user_id = ? THEN 1 ELSE 0 END) AS viewed_flag,
+           MAX(CASE WHEN l.user_id = ? THEN 1 ELSE 0 END) AS liked_flag,
+           COUNT(DISTINCT l.id) AS likes_count
          FROM chat_statuses s
          LEFT JOIN chat_status_views v ON v.status_id = s.id AND v.user_id = ?
+         LEFT JOIN chat_status_likes l ON l.status_id = s.id
          WHERE s.expires_at > ?
+         GROUP BY s.id
          ORDER BY s.id ASC`,
-        [userId, nowStr],
+        [userId, userId, userId, nowStr],
       );
       const statuses = rows.map((r) => ({
         id: Number(r.id),
@@ -2693,7 +2745,9 @@ async function startServer() {
         bg_color: r.bg_color ? String(r.bg_color) : null,
         created_at: String(r.created_at || ''),
         expires_at: String(r.expires_at || ''),
-        viewed_by_me: Boolean(r.view_row_id),
+        viewed_by_me: Boolean(Number(r.viewed_flag || 0)),
+        liked_by_me: Boolean(Number(r.liked_flag || 0)),
+        likes_count: Number(r.likes_count || 0),
       }));
       const unseen_count = statuses.filter((s) => !s.viewed_by_me).length;
       res.json({ statuses, unseen_count });
@@ -2730,14 +2784,65 @@ async function startServer() {
     }
   });
 
+  app.post('/api/chat/statuses/:id/like', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const statusId = Number(req.params.id);
+      if (!Number.isInteger(statusId) || statusId <= 0) {
+        return res.status(400).json({ error: 'Invalid status ID.' });
+      }
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const statusRow = await db.queryOne<{ id: number }>(
+        'SELECT id FROM chat_statuses WHERE id = ?',
+        [statusId],
+      );
+      if (!statusRow) return res.status(404).json({ error: 'Status not found.' });
+
+      const existing = await db.queryOne<{ id: number }>(
+        'SELECT id FROM chat_status_likes WHERE status_id = ? AND user_id = ?',
+        [statusId, userId],
+      );
+      let liked = false;
+      if (existing) {
+        await db.execute('DELETE FROM chat_status_likes WHERE status_id = ? AND user_id = ?', [
+          statusId,
+          userId,
+        ]);
+        liked = false;
+      } else {
+        try {
+          await db.execute(
+            'INSERT INTO chat_status_likes (status_id, user_id, liked_at) VALUES (?, ?, ?)',
+            [statusId, userId, toSqlDate()],
+          );
+        } catch {
+          // ignore duplicate race
+        }
+        liked = true;
+      }
+
+      const cntRow = await db.queryOne<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM chat_status_likes WHERE status_id = ?',
+        [statusId],
+      );
+      chatHub.broadcastStatusesUpdated();
+      res.json({ liked, likes_count: Number(cntRow?.cnt || 0) });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not update status like.' });
+    }
+  });
+
   app.get('/api/admin/chat/statuses', requireAuth, requireAdmin, async (_req, res) => {
     try {
       const db = getDb();
       const nowStr = toSqlDate();
       const rows = await db.query<Record<string, any>>(
-        `SELECT s.*, COUNT(v.id) AS views_count
+        `SELECT s.*,
+           COUNT(DISTINCT v.id) AS views_count,
+           COUNT(DISTINCT l.id) AS likes_count
          FROM chat_statuses s
          LEFT JOIN chat_status_views v ON v.status_id = s.id
+         LEFT JOIN chat_status_likes l ON l.status_id = s.id
          WHERE s.expires_at > ?
          GROUP BY s.id
          ORDER BY s.id DESC
@@ -2755,6 +2860,7 @@ async function startServer() {
           created_at: String(r.created_at || ''),
           expires_at: String(r.expires_at || ''),
           views_count: Number(r.views_count || 0),
+          likes_count: Number(r.likes_count || 0),
         })),
       });
     } catch (err: any) {
@@ -2810,6 +2916,7 @@ async function startServer() {
           created_at: String(row!.created_at || ''),
           expires_at: String(row!.expires_at || ''),
           views_count: 0,
+          likes_count: 0,
         },
       });
     } catch (err: any) {
@@ -2833,6 +2940,15 @@ async function startServer() {
          LIMIT 200`,
         [statusId],
       );
+      const likers = await db.query<Record<string, any>>(
+        `SELECT u.id AS user_id, u.full_name, u.mobile, u.avatar_seed, l.liked_at
+         FROM chat_status_likes l
+         INNER JOIN users u ON u.id = l.user_id
+         WHERE l.status_id = ?
+         ORDER BY l.id DESC
+         LIMIT 200`,
+        [statusId],
+      );
       res.json({
         viewers: viewers.map((r) => ({
           user_id: Number(r.user_id),
@@ -2841,9 +2957,16 @@ async function startServer() {
           avatar_seed: String(r.avatar_seed || r.user_id),
           viewed_at: String(r.viewed_at || ''),
         })),
+        likers: likers.map((r) => ({
+          user_id: Number(r.user_id),
+          full_name: String(r.full_name || ''),
+          mobile: String(r.mobile || ''),
+          avatar_seed: String(r.avatar_seed || r.user_id),
+          liked_at: String(r.liked_at || ''),
+        })),
       });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Failed to load status viewers.' });
+      res.status(500).json({ error: err.message || 'Failed to load status insights.' });
     }
   });
 
@@ -2855,6 +2978,7 @@ async function startServer() {
       }
       const db = getDb();
       await db.execute('DELETE FROM chat_status_views WHERE status_id = ?', [statusId]);
+      await db.execute('DELETE FROM chat_status_likes WHERE status_id = ?', [statusId]);
       await db.execute('DELETE FROM chat_statuses WHERE id = ?', [statusId]);
       chatHub.broadcastStatusesUpdated();
       res.json({ ok: true });
@@ -3048,6 +3172,16 @@ async function startServer() {
         if (parent) replyToId = parent.id;
       }
 
+      let replyStatusId: number | null = null;
+      const rawReplyStatusId = Number(req.body?.reply_status_id || 0);
+      if (Number.isInteger(rawReplyStatusId) && rawReplyStatusId > 0) {
+        const stRow = await db.queryOne<{ id: number }>(
+          'SELECT id FROM chat_statuses WHERE id = ?',
+          [rawReplyStatusId],
+        );
+        if (stRow) replyStatusId = stRow.id;
+      }
+
       const nowStr = toSqlDate();
       const upd = await db.execute(
         `UPDATE chat_messages SET is_read_by_admin = 1 WHERE conversation_user_id = ? AND sender_role = 'user' AND is_read_by_admin = 0`,
@@ -3057,9 +3191,9 @@ async function startServer() {
         chatHub.broadcastChatRead({ conversation_user_id: targetId, reader_role: 'admin' });
       }
       const ins = await db.execute(
-        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, reply_to_id, is_read_by_admin, is_read_by_user, created_at)
-         VALUES (?, ?, 'admin', ?, ?, NULL, ?, 1, 0, ?)`,
-        [targetId, req.realUser!.id, text, rawImageUrl || null, replyToId, nowStr],
+        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, reply_to_id, reply_status_id, is_read_by_admin, is_read_by_user, created_at)
+         VALUES (?, ?, 'admin', ?, ?, NULL, ?, ?, 1, 0, ?)`,
+        [targetId, req.realUser!.id, text, rawImageUrl || null, replyToId, replyStatusId, nowStr],
       );
       const row = await db.queryOne<Record<string, any>>('SELECT * FROM chat_messages WHERE id = ?', [ins.insertId]);
       const [dto] = await hydrateChatMessages(db, [row!]);

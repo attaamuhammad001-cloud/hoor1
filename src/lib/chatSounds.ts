@@ -1,5 +1,3 @@
-const CHAT_MUTE_STORAGE_KEY = 'hoor_chat_sounds_muted';
-
 let sharedAudioCtx: AudioContext | null = null;
 
 function getAudioContext(): AudioContext | null {
@@ -17,28 +15,12 @@ function getAudioContext(): AudioContext | null {
   return sharedAudioCtx;
 }
 
-export function isChatMuted(): boolean {
-  try {
-    return localStorage.getItem(CHAT_MUTE_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function setChatMuted(muted: boolean): void {
-  try {
-    localStorage.setItem(CHAT_MUTE_STORAGE_KEY, muted ? '1' : '0');
-  } catch {
-    // ignore storage errors
-  }
-}
-
 function playTone(
   freq: number,
   startOffsetSec: number,
   durationSec: number,
   type: OscillatorType = 'sine',
-  peakGain = 0.08,
+  peakGain = 0.085,
   endFreq?: number,
 ) {
   const ctx = getAudioContext();
@@ -53,7 +35,7 @@ function playTone(
       osc.frequency.exponentialRampToValueAtTime(endFreq, now + durationSec);
     }
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(peakGain, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(peakGain, now + 0.01);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
     osc.connect(gain);
     gain.connect(ctx.destination);
@@ -64,51 +46,50 @@ function playTone(
   }
 }
 
+/** Crisp outgoing WhatsApp pop + subtle upward whoosh */
 export function playChatSendSound(): void {
-  if (isChatMuted()) return;
-  playTone(540, 0, 0.085, 'sine', 0.065, 920);
-  playTone(1040, 0.045, 0.09, 'triangle', 0.05);
+  playTone(460, 0, 0.075, 'sine', 0.07, 940);
+  playTone(1080, 0.04, 0.085, 'triangle', 0.055, 1320);
 }
 
+/** Iconic warm double-chime incoming message notification */
 export function playChatReceiveSound(): void {
-  if (isChatMuted()) return;
-  playTone(659.25, 0, 0.12, 'sine', 0.085);
-  playTone(987.77, 0.08, 0.15, 'sine', 0.08);
-  playTone(1318.51, 0.17, 0.2, 'triangle', 0.05);
+  playTone(698.46, 0, 0.11, 'sine', 0.095);
+  playTone(1046.5, 0.075, 0.14, 'sine', 0.09);
+  playTone(1396.91, 0.155, 0.19, 'triangle', 0.055);
 }
 
 export function playChatOpenSound(): void {
-  if (isChatMuted()) return;
-  playTone(523.25, 0, 0.08, 'sine', 0.045);
-  playTone(783.99, 0.055, 0.12, 'sine', 0.045);
+  playTone(523.25, 0, 0.075, 'sine', 0.05);
+  playTone(783.99, 0.05, 0.11, 'sine', 0.05);
 }
 
 export function playChatBlockedSound(): void {
-  if (isChatMuted()) return;
-  playTone(300, 0, 0.13, 'sawtooth', 0.045);
-  playTone(210, 0.12, 0.18, 'sawtooth', 0.045);
+  playTone(290, 0, 0.13, 'sawtooth', 0.05);
+  playTone(205, 0.12, 0.18, 'sawtooth', 0.05);
 }
 
 export function playChatReactSound(): void {
-  if (isChatMuted()) return;
-  playTone(740, 0, 0.075, 'sine', 0.065, 1180);
-  playTone(1479.98, 0.055, 0.12, 'triangle', 0.055);
+  playTone(720, 0, 0.07, 'sine', 0.075, 1220);
+  playTone(1567.98, 0.05, 0.11, 'triangle', 0.06);
+}
+
+export function playChatLikeSound(): void {
+  playTone(587.33, 0, 0.08, 'sine', 0.075, 880);
+  playTone(1174.66, 0.055, 0.13, 'triangle', 0.065);
 }
 
 export function playChatMenuSound(): void {
-  if (isChatMuted()) return;
-  playTone(430, 0, 0.05, 'sine', 0.045);
-  playTone(650, 0.03, 0.065, 'triangle', 0.04);
+  playTone(460, 0, 0.048, 'sine', 0.05);
+  playTone(690, 0.028, 0.065, 'triangle', 0.045);
 }
 
 export function playChatStatusSound(): void {
-  if (isChatMuted()) return;
-  playTone(587.33, 0, 0.11, 'sine', 0.06);
-  playTone(880, 0.07, 0.14, 'sine', 0.06);
-  playTone(1174.66, 0.14, 0.22, 'triangle', 0.045);
+  playTone(587.33, 0, 0.1, 'sine', 0.065);
+  playTone(880, 0.065, 0.13, 'sine', 0.065);
+  playTone(1174.66, 0.13, 0.2, 'triangle', 0.05);
 }
 
 export function playChatTickSound(): void {
-  if (isChatMuted()) return;
-  playTone(760, 0, 0.045, 'sine', 0.032);
+  playTone(780, 0, 0.045, 'sine', 0.04);
 }

@@ -172,6 +172,7 @@ export type AppRoute =
   | 'my-plans'
   | 'bind-account'
   | 'support'
+  | 'live-chat'
   | 'admin';
 
 export interface WhatsAppRewardRecord {
@@ -195,6 +196,14 @@ export interface ChatReplyPreview {
   image_url: string | null;
 }
 
+export interface ChatStatusReplyPreview {
+  id: number;
+  media_type: 'image' | 'text';
+  image_url: string | null;
+  caption: string;
+  bg_color: string | null;
+}
+
 export interface ChatMessage {
   id: number;
   conversation_user_id: number;
@@ -205,6 +214,8 @@ export interface ChatMessage {
   reactions: Record<string, number[]>;
   reply_to_id: number | null;
   reply_to?: ChatReplyPreview | null;
+  reply_status_id?: number | null;
+  reply_status?: ChatStatusReplyPreview | null;
   is_read_by_admin: boolean;
   is_read_by_user: boolean;
   created_at: string;
@@ -236,6 +247,14 @@ export interface ChatStatusViewer {
   viewed_at: string;
 }
 
+export interface ChatStatusLiker {
+  user_id: number;
+  full_name: string;
+  mobile: string;
+  avatar_seed: string;
+  liked_at: string;
+}
+
 export interface ChatStatusItem {
   id: number;
   admin_id: number;
@@ -246,7 +265,9 @@ export interface ChatStatusItem {
   created_at: string;
   expires_at: string;
   viewed_by_me?: boolean;
+  liked_by_me?: boolean;
   views_count?: number;
+  likes_count?: number;
 }
 
 export type AdminTab =

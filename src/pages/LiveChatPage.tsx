@@ -6,7 +6,7 @@ import {
   Ban,
   CheckCheck,
   CircleDot,
-  HelpCircle,
+  Heart,
   Home,
   ImagePlus,
   Loader2,
@@ -14,21 +14,18 @@ import {
   MessageSquareText,
   Reply,
   Send,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import { api, HOOR_LOGO_PATH, uploadChatPhoto } from '../lib/api';
 import {
-  isChatMuted,
   playChatBlockedSound,
+  playChatLikeSound,
   playChatOpenSound,
   playChatReactSound,
   playChatReceiveSound,
   playChatSendSound,
   playChatStatusSound,
   playChatTickSound,
-  setChatMuted,
 } from '../lib/chatSounds';
 import { useChatSocket } from '../lib/useChatSocket';
 import type { ChatWsEvent } from '../lib/useChatSocket';
@@ -39,12 +36,6 @@ import {
   TypingDotsBubble,
 } from '../components/ChatMessageBubble';
 import { WhatsAppStatusViewer } from '../components/WhatsAppStatusViewer';
-
-const QUICK_HELP_PROMPTS = [
-  'Assalam-o-Alaikum, I need deposit help',
-  'Please check my withdrawal status',
-  'Tell me about investment plans',
-];
 
 export function LiveChatPage({
   user,
@@ -60,14 +51,13 @@ export function LiveChatPage({
   notify: (msg: string, type?: 'success' | 'error') => void;
 }) {
   const [waTab, setWaTab] = useState<'chats' | 'status'>('chats');
-  const [mobileView, setMobileView] = useState<'home' | 'chat'>('home');
+  const [mobileView, setMobileView] = useState<'home' | 'chat'>('chat');
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [draft, setDraft] = useState('');
   const [chatBlocked, setChatBlocked] = useState(Boolean(user.is_chat_blocked));
-  const [muted, setMuted] = useState(() => isChatMuted());
   const [adminTyping, setAdminTyping] = useState(false);
 
   const [pendingPhotoUrl, setPendingPhotoUrl] = useState<string | null>(null);
@@ -86,8 +76,6 @@ export function LiveChatPage({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const typingTimerRef = useRef<number | null>(null);
-  const mobileViewRef = useRef(mobileView);
-  mobileViewRef.current = mobileView;
 
   useEffect(() => {
     setChatBlocked(Boolean(user.is_chat_blocked));
@@ -99,7 +87,7 @@ export function LiveChatPage({
     });
   }, []);
 
-  // Track visualViewport so composer sits right above the mobile keyboard
+  // Track visualViewport so composer lifts smoothly above the mobile keyboard
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const vv = window.visualViewport;
@@ -251,13 +239,6 @@ export function LiveChatPage({
     onEvent: handleWsEvent,
   });
 
-  const handleToggleMute = () => {
-    const next = !muted;
-    setMuted(next);
-    setChatMuted(next);
-    if (!next) playChatOpenSound();
-  };
-
   const handlePickPhoto = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -324,7 +305,69 @@ export function LiveChatPage({
     }
   };
 
-  const sendDirectMessage = async (textVal: string, photoVal: string | null, replyMsg: ChatMessage | null) => {
+  const handleToggleStatusLike = async (statusId: number) => {
+    const prevSnapshot = statuses;
+    setStatuses((curr) =>
+      curr.map((s) => {
+        if (s.id !== statusId) return s;
+        const nextLiked = !s.liked_by_me;
+        const nextCount = Math.max(0, Number(s.likes_count || 0) + (nextLiked ? 1 : -1));
+        return { ...s, liked_by_me: nextLiked, likes_count: nextCount };
+      }),
+    );
+    playChatLikeSound();
+    try {
+      const res = await api<{ liked: boolean; likes_count: number }>(
+        `/api/chat/statuses/${statusId}/like`,
+        { method: 'POST' },
+      );
+      setStatuses((curr) =>
+        curr.map((s) =>
+          s.id === statusId ? { ...s, liked_by_me: res.liked, likes_count: res.likes_count } : s,
+        ),
+      );
+    } catch (err: any) {
+      setStatuses(prevSnapshot);
+      notify(err.message || 'Could not update status like.', 'error');
+    }
+  };
+
+  const handleReplyStatus = async (status: ChatStatusItem, text: string) => {
+    if (chatBlocked) return;
+    const clean = text.trim();
+    if (!clean) return;
+    try {
+      const res = await api<{ message: ChatMessage }>('/api/chat/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          message: clean,
+          reply_status_id: status.id,
+        }),
+      });
+      playChatSendSound();
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === res.message.id)) return prev;
+        return [...prev, res.message];
+      });
+      setWaTab('chats');
+      setMobileView('chat');
+      window.setTimeout(() => {
+        scrollToBottom(true);
+        inputRef.current?.focus();
+      }, 120);
+      notify('Status reply sent to Support Chat!', 'success');
+    } catch (err: any) {
+      playChatBlockedSound();
+      notify(err.message || 'Could not send status reply.', 'error');
+      if (err?.status === 403) setChatBlocked(true);
+    }
+  };
+
+  const sendDirectMessage = async (
+    textVal: string,
+    photoVal: string | null,
+    replyMsg: ChatMessage | null,
+  ) => {
     if (sending || uploadingPhoto || chatBlocked) return;
     const text = textVal.trim();
     if (!text && !photoVal) return;
@@ -391,15 +434,15 @@ export function LiveChatPage({
       }
       className="fixed inset-x-0 top-0 z-[130] flex h-[100dvh] flex-col bg-[#EFEAE2]"
     >
-      {/* Main WhatsApp Responsive Frame (Full-Page Mobile & Split-Screen Desktop) */}
+      {/* Full-Page Responsive Messenger Shell */}
       <div className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 overflow-hidden bg-white shadow-2xl lg:my-3 lg:rounded-3xl lg:border lg:border-black/10">
-        {/* LEFT PANE: WhatsApp Chats + Status Tabs */}
+        {/* LEFT PANE: Chats | Status Tabs */}
         <aside
           className={`flex w-full flex-col border-r border-black/10 bg-white lg:w-[370px] lg:shrink-0 ${
             mobileView === 'chat' ? 'hidden lg:flex' : 'flex'
           }`}
         >
-          {/* WhatsApp Deep Teal Header */}
+          {/* Deep Teal Header (Zero third-party brand word) */}
           <div className="shrink-0 bg-gradient-to-r from-[#008069] to-[#075E54] px-3.5 pt-3 pb-0 text-white">
             <div className="flex items-center justify-between gap-2 pb-3">
               <div className="flex min-w-0 items-center gap-2.5">
@@ -414,7 +457,7 @@ export function LiveChatPage({
                 </button>
                 <div className="min-w-0">
                   <h1 className="truncate text-base font-extrabold tracking-tight">
-                    {settings.site_name} WhatsApp Chat
+                    {settings.site_name} Live Support
                   </h1>
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-100">
                     <span
@@ -427,29 +470,18 @@ export function LiveChatPage({
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  data-no-morph="true"
-                  onClick={handleToggleMute}
-                  aria-label={muted ? 'Unmute sounds' : 'Mute sounds'}
-                  className="flex h-10 w-10 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/22"
-                >
-                  {muted ? <VolumeX className="h-4.5 w-4.5" /> : <Volume2 className="h-4.5 w-4.5" />}
-                </button>
-                <button
-                  type="button"
-                  data-no-morph="true"
-                  onClick={() => onNavigate('dashboard')}
-                  aria-label="Home"
-                  className="flex h-10 w-10 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/22"
-                >
-                  <Home className="h-4.5 w-4.5" />
-                </button>
-              </div>
+              <button
+                type="button"
+                data-no-morph="true"
+                onClick={() => onNavigate('dashboard')}
+                aria-label="Home"
+                className="flex h-10 w-10 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/22"
+              >
+                <Home className="h-4.5 w-4.5" />
+              </button>
             </div>
 
-            {/* WhatsApp Tab Bar: CHATS | STATUS */}
+            {/* Tab Bar: CHATS | STATUS */}
             <div className="grid grid-cols-2 text-xs font-extrabold tracking-wide">
               <button
                 type="button"
@@ -503,52 +535,16 @@ export function LiveChatPage({
             </div>
           </div>
 
-          {/* Left Pane Tab Content */}
+          {/* Left Pane Body */}
           <div className="relative min-h-0 flex-1 overflow-y-auto bg-white">
             {waTab === 'chats' ? (
+              /* CHATS TAB: Clean Messenger Chat List Only */
               <div className="divide-y divide-black/6">
-                {/* Quick Admin Status Highlight Row inside Chats (if unseen or active) */}
-                {statuses.length > 0 && (
-                  <button
-                    type="button"
-                    data-no-morph="true"
-                    onClick={() => openStatusAt(0)}
-                    className="flex w-full items-center gap-3 bg-[#F7FBF9] px-4 py-2.5 text-left transition hover:bg-[#ECF7F2]"
-                  >
-                    <div
-                      className={`rounded-full p-[2.5px] ${
-                        unseenStatusesCount > 0
-                          ? 'bg-gradient-to-tr from-[#25D366] to-[#00A884]'
-                          : 'bg-slate-300'
-                      }`}
-                    >
-                      <img
-                        src={settings.site_logo_url || HOOR_LOGO_PATH}
-                        alt="Status"
-                        referrerPolicy="no-referrer"
-                        className="h-10 w-10 rounded-full border-2 border-white object-cover"
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-extrabold text-[#111B21]">
-                        {settings.site_name} Status Updates
-                      </p>
-                      <p className="truncate text-[11px] font-semibold text-[#008069]">
-                        {unseenStatusesCount > 0
-                          ? `${unseenStatusesCount} new update${unseenStatusesCount > 1 ? 's' : ''} · Tap to view`
-                          : `${statuses.length} active status · Tap to view`}
-                      </p>
-                    </div>
-                    <span className="text-[11px] font-extrabold text-[#00A884]">View</span>
-                  </button>
-                )}
-
-                {/* Official Support Admin Thread Row (WhatsApp Chat Row) */}
                 <button
                   type="button"
                   data-no-morph="true"
                   onClick={openChatThread}
-                  className="flex w-full items-center gap-3 bg-[#F0F2F5]/65 px-4 py-3.5 text-left transition hover:bg-[#F5F6F6] lg:bg-[#E7FCEB]/45"
+                  className="flex w-full items-center gap-3 bg-[#E7FCEB]/45 px-4 py-4 text-left transition hover:bg-[#F5F6F6]"
                 >
                   <div className="relative shrink-0">
                     <div
@@ -562,7 +558,7 @@ export function LiveChatPage({
                     >
                       <img
                         src={settings.site_logo_url || HOOR_LOGO_PATH}
-                        alt="Admin Support"
+                        alt="Support Admin"
                         referrerPolicy="no-referrer"
                         className="h-13 w-13 rounded-full border-2 border-white object-cover shadow-xs"
                       />
@@ -600,11 +596,11 @@ export function LiveChatPage({
                               />
                             )}
                             <span className="truncate">
-                              {lastMessage.message || (lastMessage.image_url ? '📷 Photo' : '')}
+                              {lastMessage.message || (lastMessage.image_url ? 'Photo' : '')}
                             </span>
                           </>
                         ) : (
-                          <span className="truncate">Tap to start chatting with Admin</span>
+                          <span className="truncate">Tap to open live support chat</span>
                         )}
                       </div>
 
@@ -616,37 +612,15 @@ export function LiveChatPage({
                     </div>
                   </div>
                 </button>
-
-                {/* Helpful Topics Block */}
-                <div className="space-y-2 p-4">
-                  <p className="flex items-center gap-1.5 text-xs font-extrabold text-[#54656F]">
-                    <HelpCircle className="h-3.5 w-3.5 text-[#008069]" />
-                    <span>Quick Support Topics</span>
-                  </p>
-                  <div className="flex flex-col gap-2">
-                    {QUICK_HELP_PROMPTS.map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        data-no-morph="true"
-                        onClick={() => {
-                          setDraft(q);
-                          openChatThread();
-                          window.setTimeout(() => inputRef.current?.focus(), 180);
-                        }}
-                        className="rounded-xl border border-black/8 bg-[#F7F8FA] px-3 py-2.5 text-left text-xs font-bold text-[#111B21] transition hover:border-[#00A884]/40 hover:bg-[#E7FCEB]/50"
-                      >
-                        {q}
-                      </button>
-                    ))}
-                  </div>
-                </div>
               </div>
             ) : (
-              /* STATUS TAB (WhatsApp Status Tab Style) */
+              /* STATUS TAB: Rich Stories List with Like & Reply */
               <div className="divide-y divide-black/6">
-                <div className="bg-[#F7F8FA] px-4 py-2 text-[11px] font-extrabold uppercase tracking-wide text-[#54656F]">
-                  Admin Updates
+                <div className="flex items-center justify-between bg-[#F7F8FA] px-4 py-2.5 text-[11px] font-extrabold uppercase tracking-wide text-[#54656F]">
+                  <span>Recent Updates</span>
+                  {statuses.length > 0 && (
+                    <span className="text-[#008069]">{statuses.length} active</span>
+                  )}
                 </div>
 
                 {loadingStatuses ? (
@@ -664,7 +638,7 @@ export function LiveChatPage({
                   </div>
                 ) : (
                   <>
-                    {/* Summary WhatsApp Status Ring Row */}
+                    {/* Summary Official Ring Row */}
                     <button
                       type="button"
                       data-no-morph="true"
@@ -692,60 +666,98 @@ export function LiveChatPage({
                         <p className="text-xs font-medium text-[#54656F]">
                           {statuses.length} update{statuses.length > 1 ? 's' : ''} ·{' '}
                           {unseenStatusesCount > 0
-                            ? `${unseenStatusesCount} unseen`
+                            ? `${unseenStatusesCount} new`
                             : 'All viewed'}
                         </p>
                       </div>
-                      <span className="text-xs font-extrabold text-[#008069]">Watch</span>
+                      <span className="rounded-xl bg-[#E7FCEB] px-3 py-1.5 text-xs font-extrabold text-[#008069]">
+                        View All
+                      </span>
                     </button>
 
-                    {/* Individual Status Items */}
+                    {/* Individual Interactive Status Rows with Quick Like + Reply */}
                     {statuses.map((st, idx) => (
-                      <button
+                      <div
                         key={st.id}
-                        type="button"
-                        data-no-morph="true"
-                        onClick={() => openStatusAt(idx)}
-                        className="flex w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-[#F5F6F6]"
+                        className="flex items-center gap-3 px-4 py-3 transition hover:bg-[#F5F6F6]"
                       >
-                        <div
-                          className={`h-11 w-11 shrink-0 overflow-hidden rounded-full border-2 p-0.5 ${
-                            st.viewed_by_me ? 'border-slate-300' : 'border-[#25D366]'
+                        <button
+                          type="button"
+                          data-no-morph="true"
+                          onClick={() => openStatusAt(idx)}
+                          className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                        >
+                          <div
+                            className={`h-12 w-12 shrink-0 overflow-hidden rounded-full border-2 p-0.5 ${
+                              st.viewed_by_me ? 'border-slate-300' : 'border-[#25D366]'
+                            }`}
+                          >
+                            {st.media_type === 'image' && st.image_url ? (
+                              <img
+                                src={st.image_url}
+                                alt="Status preview"
+                                referrerPolicy="no-referrer"
+                                className="h-full w-full rounded-full object-cover"
+                              />
+                            ) : (
+                              <div
+                                style={{ backgroundColor: st.bg_color || '#075E54' }}
+                                className="flex h-full w-full items-center justify-center rounded-full text-[11px] font-extrabold text-white"
+                              >
+                                Aa
+                              </div>
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-extrabold text-[#111B21]">
+                              {st.caption || (st.media_type === 'image' ? 'Photo Status' : 'Text Update')}
+                            </p>
+                            <p className="mt-0.5 text-[11px] font-medium text-[#667781]">
+                              {formatWhatsAppTime(st.created_at)} ·{' '}
+                              {st.viewed_by_me ? 'Viewed' : 'New'}
+                            </p>
+                          </div>
+                        </button>
+
+                        {/* Quick Like Status Button */}
+                        <motion.button
+                          type="button"
+                          data-no-morph="true"
+                          whileTap={{ scale: 0.85 }}
+                          onClick={() => void handleToggleStatusLike(st.id)}
+                          aria-label={st.liked_by_me ? 'Unlike status' : 'Like status'}
+                          className={`inline-flex h-9 items-center gap-1 rounded-full border px-2.5 text-[11px] font-extrabold transition ${
+                            st.liked_by_me
+                              ? 'border-rose-300 bg-rose-50 text-rose-600'
+                              : 'border-black/10 bg-[#F7F8FA] text-[#54656F] hover:text-rose-600'
                           }`}
                         >
-                          {st.media_type === 'image' && st.image_url ? (
-                            <img
-                              src={st.image_url}
-                              alt="Status preview"
-                              referrerPolicy="no-referrer"
-                              className="h-full w-full rounded-full object-cover"
-                            />
-                          ) : (
-                            <div
-                              style={{ backgroundColor: st.bg_color || '#075E54' }}
-                              className="flex h-full w-full items-center justify-center rounded-full text-[10px] font-extrabold text-white"
-                            >
-                              Aa
-                            </div>
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-extrabold text-[#111B21]">
-                            {st.caption || (st.media_type === 'image' ? 'Photo Status' : 'Text Update')}
-                          </p>
-                          <p className="text-[11px] font-medium text-[#667781]">
-                            {formatWhatsAppTime(st.created_at)} ·{' '}
-                            {st.viewed_by_me ? 'Viewed' : 'New update'}
-                          </p>
-                        </div>
-                      </button>
+                          <Heart
+                            className={`h-3.5 w-3.5 ${
+                              st.liked_by_me ? 'fill-rose-500 text-rose-500' : ''
+                            }`}
+                          />
+                          <span className="tabular-nums">{st.likes_count || 0}</span>
+                        </motion.button>
+
+                        {/* Quick Reply-to-Status Button */}
+                        <button
+                          type="button"
+                          data-no-morph="true"
+                          onClick={() => openStatusAt(idx)}
+                          aria-label="Reply to status"
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#00A884]/25 bg-[#E7FCEB] text-[#008069] hover:bg-[#D9FDD3]"
+                        >
+                          <Reply className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     ))}
                   </>
                 )}
               </div>
             )}
 
-            {/* Mobile WhatsApp Floating Chat Button */}
+            {/* Mobile Quick Open Chat FAB */}
             <motion.button
               type="button"
               data-no-morph="true"
@@ -759,13 +771,13 @@ export function LiveChatPage({
           </div>
         </aside>
 
-        {/* RIGHT PANE: Active Full-Page WhatsApp Chat Conversation */}
+        {/* RIGHT PANE: Authentic WhatsApp-Style Chat Window with Doodle Wallpaper */}
         <section
-          className={`relative flex min-h-0 flex-1 flex-col bg-[#EFEAE2] ${
+          className={`hoor-chat-doodle relative flex min-h-0 flex-1 flex-col ${
             mobileView === 'home' ? 'hidden lg:flex' : 'flex'
           }`}
         >
-          {/* WhatsApp Chat Conversation Header */}
+          {/* Chat Conversation Header */}
           <div className="relative z-10 flex shrink-0 items-center justify-between gap-2 bg-gradient-to-r from-[#008069] to-[#075E54] px-3 py-2.5 text-white shadow-sm sm:px-4">
             <div className="flex min-w-0 items-center gap-2.5">
               <button
@@ -773,7 +785,7 @@ export function LiveChatPage({
                 data-no-morph="true"
                 onClick={() => setMobileView('home')}
                 aria-label="Back to Chats and Status"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/22 lg:hidden"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/22"
               >
                 <ArrowLeft className="h-5 w-5" />
               </button>
@@ -817,7 +829,7 @@ export function LiveChatPage({
                   {adminTyping
                     ? 'typing…'
                     : connected
-                      ? 'online · Hold message to react, reply, copy'
+                      ? 'online · Hold message to react, reply or copy'
                       : 'reconnecting…'}
                 </p>
               </div>
@@ -832,32 +844,20 @@ export function LiveChatPage({
                   className="inline-flex h-9 items-center gap-1 rounded-full bg-white/15 px-3 text-[11px] font-extrabold text-white transition hover:bg-white/25"
                 >
                   <CircleDot className="h-3.5 w-3.5 text-[#25D366]" />
-                  <span>Status</span>
+                  <span>Status ({statuses.length})</span>
                 </button>
               )}
               <button
                 type="button"
                 data-no-morph="true"
-                onClick={handleToggleMute}
-                aria-label={muted ? 'Unmute sounds' : 'Mute sounds'}
+                onClick={() => onNavigate('dashboard')}
+                aria-label="Exit Live Chat"
                 className="flex h-9 w-9 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/22"
               >
-                {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                <Home className="h-4 w-4" />
               </button>
             </div>
           </div>
-
-          {/* WhatsApp Doodle Wallpaper Overlay */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 opacity-[0.06]"
-            style={{
-              backgroundImage:
-                'radial-gradient(#075E54 1px, transparent 1px), radial-gradient(#008069 1px, transparent 1px)',
-              backgroundSize: '28px 28px',
-              backgroundPosition: '0 0, 14px 14px',
-            }}
-          />
 
           {/* Scrollable Messages Stream */}
           <div className="relative z-10 min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain px-3 py-4 sm:px-6">
@@ -927,14 +927,15 @@ export function LiveChatPage({
                     exit={{ opacity: 0, height: 0 }}
                     className="overflow-hidden border-t border-black/8 bg-white px-3 py-2"
                   >
-                    <div className="flex items-center gap-2 rounded-xl border-l-4 border-[#00A884] bg-[#F0F2F5] px-3 py-1.5">
+                    <div className="flex items-center gap-2 rounded-xl border border-black/10 bg-[#F0F2F5] px-3 py-1.5">
+                      <span className="h-7 w-1 shrink-0 rounded-full bg-[#00A884]" />
                       <Reply className="h-4 w-4 shrink-0 text-[#008069]" />
                       <div className="min-w-0 flex-1">
                         <p className="text-[11px] font-extrabold text-[#008069]">
                           Replying to {replyingTo.sender_role === 'admin' ? 'Admin' : 'Yourself'}
                         </p>
                         <p className="truncate text-xs text-[#54656F]">
-                          {replyingTo.message || (replyingTo.image_url ? '📷 Photo' : '')}
+                          {replyingTo.message || (replyingTo.image_url ? 'Photo' : '')}
                         </p>
                       </div>
                       <button
@@ -1057,19 +1058,22 @@ export function LiveChatPage({
         </section>
       </div>
 
-      {/* Full-Screen WhatsApp Status Story Viewer */}
+      {/* Full-Screen Story Status Viewer with Like & Reply-to-Status */}
       <WhatsAppStatusViewer
         open={statusViewerOpen}
         statuses={statuses}
         initialIndex={statusStartIndex}
         siteName={settings.site_name}
         siteLogoUrl={settings.site_logo_url}
+        chatBlocked={chatBlocked}
         onClose={() => setStatusViewerOpen(false)}
         onViewed={(sid) => {
           setStatuses((prev) =>
             prev.map((s) => (s.id === sid ? { ...s, viewed_by_me: true } : s)),
           );
         }}
+        onToggleLike={handleToggleStatusLike}
+        onReplyStatus={handleReplyStatus}
       />
     </div>
   );

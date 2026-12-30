@@ -10,6 +10,14 @@ export interface ChatReplyPreviewDto {
   image_url: string | null;
 }
 
+export interface ChatStatusReplyPreviewDto {
+  id: number;
+  media_type: 'image' | 'text';
+  image_url: string | null;
+  caption: string;
+  bg_color: string | null;
+}
+
 export interface ChatMessageDto {
   id: number;
   conversation_user_id: number;
@@ -20,6 +28,8 @@ export interface ChatMessageDto {
   reactions: Record<string, number[]>;
   reply_to_id: number | null;
   reply_to?: ChatReplyPreviewDto | null;
+  reply_status_id?: number | null;
+  reply_status?: ChatStatusReplyPreviewDto | null;
   is_read_by_admin: boolean;
   is_read_by_user: boolean;
   created_at: string;

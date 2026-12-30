@@ -194,6 +194,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   image_url VARCHAR(500) NULL,
   reactions_json TEXT NULL,
   reply_to_id INT NULL,
+  reply_status_id INT NULL,
   is_read_by_admin TINYINT(1) NOT NULL DEFAULT 0,
   is_read_by_user TINYINT(1) NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL,
@@ -220,4 +221,13 @@ CREATE TABLE IF NOT EXISTS chat_status_views (
   viewed_at DATETIME NOT NULL,
   UNIQUE KEY uq_status_view (status_id, user_id),
   INDEX idx_status_view_sid (status_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS chat_status_likes (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  status_id INT NOT NULL,
+  user_id INT NOT NULL,
+  liked_at DATETIME NOT NULL,
+  UNIQUE KEY uq_status_like (status_id, user_id),
+  INDEX idx_status_like_sid (status_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

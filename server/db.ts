@@ -217,6 +217,7 @@ const MYSQL_MIGRATIONS = [
     image_url VARCHAR(500) NULL,
     reactions_json TEXT NULL,
     reply_to_id INT NULL,
+    reply_status_id INT NULL,
     is_read_by_admin TINYINT(1) NOT NULL DEFAULT 0,
     is_read_by_user TINYINT(1) NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL,
@@ -241,6 +242,14 @@ const MYSQL_MIGRATIONS = [
     viewed_at DATETIME NOT NULL,
     UNIQUE KEY uq_status_view (status_id, user_id),
     INDEX idx_status_view_sid (status_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS chat_status_likes (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    status_id INT NOT NULL,
+    user_id INT NOT NULL,
+    liked_at DATETIME NOT NULL,
+    UNIQUE KEY uq_status_like (status_id, user_id),
+    INDEX idx_status_like_sid (status_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ];
 
@@ -412,6 +421,7 @@ const SQLITE_MIGRATIONS = [
     image_url TEXT NULL,
     reactions_json TEXT NULL,
     reply_to_id INTEGER NULL,
+    reply_status_id INTEGER NULL,
     is_read_by_admin INTEGER NOT NULL DEFAULT 0,
     is_read_by_user INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
@@ -437,6 +447,14 @@ const SQLITE_MIGRATIONS = [
     UNIQUE(status_id, user_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_status_view_sid ON chat_status_views(status_id)`,
+  `CREATE TABLE IF NOT EXISTS chat_status_likes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    liked_at TEXT NOT NULL,
+    UNIQUE(status_id, user_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_status_like_sid ON chat_status_likes(status_id)`,
 ];
 
 async function ensureColumn(
@@ -636,6 +654,36 @@ const VERSIONED_MIGRATIONS: VersionedMigration[] = [
           )`,
         );
         await db.execute('CREATE INDEX IF NOT EXISTS idx_status_view_sid ON chat_status_views(status_id)');
+      }
+    },
+  },
+  {
+    version: 7,
+    name: 'add_chat_status_likes_and_status_reply',
+    async up(db) {
+      await ensureColumn(db, 'chat_messages', 'reply_status_id', 'INT NULL', 'INTEGER NULL');
+      if (db.driver === 'mysql') {
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS chat_status_likes (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            status_id INT NOT NULL,
+            user_id INT NOT NULL,
+            liked_at DATETIME NOT NULL,
+            UNIQUE KEY uq_status_like (status_id, user_id),
+            INDEX idx_status_like_sid (status_id)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+        );
+      } else {
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS chat_status_likes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            status_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            liked_at TEXT NOT NULL,
+            UNIQUE(status_id, user_id)
+          )`,
+        );
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_status_like_sid ON chat_status_likes(status_id)');
       }
     },
   },

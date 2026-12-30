@@ -287,15 +287,47 @@ export function ChatMessageBubble({
               <p className="mb-0.5 text-[11px] font-extrabold text-[#008069]">{senderLabel}</p>
             )}
 
+            {/* Tagged Status Reply Snippet */}
+            {message.reply_status && (
+              <div className="mb-1.5 flex items-center gap-2 overflow-hidden rounded-xl border border-black/10 bg-black/[0.045] px-2.5 py-1.5 text-left">
+                <span className="h-7 w-1 shrink-0 rounded-full bg-[#25D366]" />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[10.5px] font-extrabold text-[#008069]">
+                    Status · Reply
+                  </p>
+                  <p className="truncate text-[11px] font-medium text-[#54656F]">
+                    {message.reply_status.caption ||
+                      (message.reply_status.media_type === 'image' ? 'Photo Status' : 'Text Update')}
+                  </p>
+                </div>
+                {message.reply_status.media_type === 'image' && message.reply_status.image_url ? (
+                  <img
+                    src={message.reply_status.image_url}
+                    alt="Tagged status"
+                    referrerPolicy="no-referrer"
+                    className="h-9 w-9 shrink-0 rounded-lg object-cover"
+                  />
+                ) : (
+                  <div
+                    style={{ backgroundColor: message.reply_status.bg_color || '#075E54' }}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[10px] font-extrabold text-white"
+                  >
+                    Aa
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Quoted Reply Snippet */}
             {message.reply_to && (
-              <div className="mb-1.5 flex items-center gap-2 overflow-hidden rounded-lg border-l-[3.5px] border-[#00A884] bg-black/[0.045] px-2.5 py-1.5 text-left">
+              <div className="mb-1.5 flex items-center gap-2 overflow-hidden rounded-xl border border-black/10 bg-black/[0.045] px-2.5 py-1.5 text-left">
+                <span className="h-7 w-1 shrink-0 rounded-full bg-[#00A884]" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[10.5px] font-extrabold text-[#008069]">
                     {message.reply_to.sender_role === 'admin' ? 'Admin Support' : 'User'}
                   </p>
                   <p className="truncate text-[11px] font-medium text-[#54656F]">
-                    {message.reply_to.message || (message.reply_to.image_url ? '📷 Photo' : 'Message')}
+                    {message.reply_to.message || (message.reply_to.image_url ? 'Photo' : 'Message')}
                   </p>
                 </div>
                 {message.reply_to.image_url && (
