@@ -6,6 +6,7 @@ export interface User {
   referred_by_id: number | null;
   role: 'admin' | 'user';
   is_banned?: boolean;
+  is_chat_blocked?: boolean;
   deposit_balance: number;
   wallet_balance: number;
   avatar_seed: string;
@@ -187,9 +188,39 @@ export interface WhatsAppRewardRecord {
   refer_code?: string;
 }
 
+export interface ChatMessage {
+  id: number;
+  conversation_user_id: number;
+  sender_id: number;
+  sender_role: 'user' | 'admin';
+  message: string;
+  image_url: string | null;
+  reactions: Record<string, number[]>;
+  is_read_by_admin: boolean;
+  is_read_by_user: boolean;
+  created_at: string;
+}
+
+export interface ChatThreadSummary {
+  user_id: number;
+  full_name: string;
+  mobile: string;
+  refer_code: string;
+  avatar_seed: string;
+  role: 'admin' | 'user';
+  is_banned: boolean;
+  is_chat_blocked: boolean;
+  online: boolean;
+  unread_count: number;
+  last_message: string | null;
+  last_sender_role: 'user' | 'admin' | null;
+  last_message_at: string | null;
+}
+
 export type AdminTab =
   | 'overview'
   | 'users'
+  | 'live-chat'
   | 'deposits'
   | 'withdrawals'
   | 'whatsapp-screenshots'

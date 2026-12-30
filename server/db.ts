@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import mysql from 'mysql2/promise';
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 
 export type DbDriver = 'mysql' | 'sqlite';
 
@@ -48,6 +48,7 @@ const MYSQL_MIGRATIONS = [
     referred_by_id INT NULL,
     role VARCHAR(20) NOT NULL DEFAULT 'user',
     is_banned TINYINT(1) NOT NULL DEFAULT 0,
+    is_chat_blocked TINYINT(1) NOT NULL DEFAULT 0,
     deposit_balance DECIMAL(14,2) NOT NULL DEFAULT 0.00,
     wallet_balance DECIMAL(14,2) NOT NULL DEFAULT 0.00,
     avatar_seed VARCHAR(64) NOT NULL,
@@ -207,6 +208,20 @@ const MYSQL_MIGRATIONS = [
     INDEX idx_wa_user (user_id),
     INDEX idx_wa_status (status)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS chat_messages (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    conversation_user_id INT NOT NULL,
+    sender_id INT NOT NULL,
+    sender_role VARCHAR(20) NOT NULL,
+    message TEXT NOT NULL,
+    image_url VARCHAR(500) NULL,
+    reactions_json TEXT NULL,
+    is_read_by_admin TINYINT(1) NOT NULL DEFAULT 0,
+    is_read_by_user TINYINT(1) NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    INDEX idx_chat_conv (conversation_user_id, id),
+    INDEX idx_chat_unread_admin (is_read_by_admin, sender_role)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ];
 
 const SQLITE_MIGRATIONS = [
@@ -219,6 +234,7 @@ const SQLITE_MIGRATIONS = [
     referred_by_id INTEGER NULL,
     role TEXT NOT NULL DEFAULT 'user',
     is_banned INTEGER NOT NULL DEFAULT 0,
+    is_chat_blocked INTEGER NOT NULL DEFAULT 0,
     deposit_balance REAL NOT NULL DEFAULT 0,
     wallet_balance REAL NOT NULL DEFAULT 0,
     avatar_seed TEXT NOT NULL,
@@ -367,6 +383,20 @@ const SQLITE_MIGRATIONS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_wa_user ON whatsapp_rewards(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_wa_status ON whatsapp_rewards(status)`,
+  `CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_user_id INTEGER NOT NULL,
+    sender_id INTEGER NOT NULL,
+    sender_role TEXT NOT NULL,
+    message TEXT NOT NULL,
+    image_url TEXT NULL,
+    reactions_json TEXT NULL,
+    is_read_by_admin INTEGER NOT NULL DEFAULT 0,
+    is_read_by_user INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_conv ON chat_messages(conversation_user_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_unread_admin ON chat_messages(is_read_by_admin, sender_role)`,
 ];
 
 async function ensureColumn(
@@ -461,6 +491,58 @@ const VERSIONED_MIGRATIONS: VersionedMigration[] = [
       }
     },
   },
+  {
+    version: 4,
+    name: 'add_chat_messages_and_is_chat_blocked',
+    async up(db) {
+      await ensureColumn(
+        db,
+        'users',
+        'is_chat_blocked',
+        'TINYINT(1) NOT NULL DEFAULT 0',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+      if (db.driver === 'mysql') {
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS chat_messages (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            conversation_user_id INT NOT NULL,
+            sender_id INT NOT NULL,
+            sender_role VARCHAR(20) NOT NULL,
+            message TEXT NOT NULL,
+            is_read_by_admin TINYINT(1) NOT NULL DEFAULT 0,
+            is_read_by_user TINYINT(1) NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL,
+            INDEX idx_chat_conv (conversation_user_id, id),
+            INDEX idx_chat_unread_admin (is_read_by_admin, sender_role)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+        );
+      } else {
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_user_id INTEGER NOT NULL,
+            sender_id INTEGER NOT NULL,
+            sender_role TEXT NOT NULL,
+            message TEXT NOT NULL,
+            is_read_by_admin INTEGER NOT NULL DEFAULT 0,
+            is_read_by_user INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+          )`,
+        );
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_chat_conv ON chat_messages(conversation_user_id, id)');
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_chat_unread_admin ON chat_messages(is_read_by_admin, sender_role)');
+      }
+    },
+  },
+  {
+    version: 5,
+    name: 'add_chat_image_and_reactions',
+    async up(db) {
+      await ensureColumn(db, 'chat_messages', 'image_url', 'VARCHAR(500) NULL', 'TEXT NULL');
+      await ensureColumn(db, 'chat_messages', 'reactions_json', 'TEXT NULL', 'TEXT NULL');
+    },
+  },
 ];
 
 async function runVersionedMigrations(db: DbClient): Promise<void> {
@@ -498,7 +580,7 @@ async function runVersionedMigrations(db: DbClient): Promise<void> {
 
 let activeDb: DbClient | null = null;
 let mysqlPool: Pool | null = null;
-let sqliteDb: DatabaseSync | null = null;
+let sqliteDb: DatabaseSyncType | null = null;
 
 function wrapMysqlConnection(conn: mysql.Pool | mysql.PoolConnection): DbClient {
   const client: DbClient = {
@@ -540,7 +622,7 @@ function wrapMysqlConnection(conn: mysql.Pool | mysql.PoolConnection): DbClient 
   return client;
 }
 
-function wrapSqlite(db: DatabaseSync): DbClient {
+function wrapSqlite(db: DatabaseSyncType): DbClient {
   const client: DbClient = {
     driver: 'sqlite',
     async query<T = Record<string, any>>(sql: string, params: any[] = []): Promise<T[]> {
@@ -615,12 +697,20 @@ export async function initDatabase(): Promise<DbClient> {
   }
 
   // Zero-config local SQL database used ONLY when MySQL env vars are not set yet.
+  let DatabaseSyncCtor: typeof DatabaseSyncType;
+  try {
+    ({ DatabaseSync: DatabaseSyncCtor } = await import('node:sqlite'));
+  } catch {
+    throw new Error(
+      'Built-in node:sqlite requires Node.js >= 22.5, or configure MySQL (DB_HOST, DB_NAME, DB_USERNAME, DB_PASSWORD) in environment variables.',
+    );
+  }
   const dataDir = path.resolve(process.cwd(), 'data');
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }
   const sqlitePath = path.join(dataDir, 'hoor2027.sqlite');
-  sqliteDb = new DatabaseSync(sqlitePath);
+  sqliteDb = new DatabaseSyncCtor(sqlitePath);
   sqliteDb.exec('PRAGMA journal_mode = WAL;');
   sqliteDb.exec('PRAGMA foreign_keys = ON;');
   for (const ddl of SQLITE_MIGRATIONS) {

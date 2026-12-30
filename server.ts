@@ -3,9 +3,12 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
+import { createChatHub } from './server/chatWs';
+import type { ChatMessageDto } from './server/chatWs';
 import {
   getAllSettings,
   getDb,
@@ -226,6 +229,8 @@ async function startServer() {
   }, 60 * 1000);
 
   const app = express();
+  const httpServer = http.createServer(app);
+  const chatHub = createChatHub(httpServer);
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '6mb' }));
   app.use(express.urlencoded({ extended: true }));
@@ -404,6 +409,7 @@ async function startServer() {
     const settings = await buildPublicSettings();
     res.json({
       user: sanitizeUser(fresh),
+      token: req.authToken || null,
       is_impersonating: Boolean(req.adminActorId && req.realUser?.role === 'admin'),
       admin_user: req.adminActorId && req.realUser?.role === 'admin' ? req.realUser : null,
       settings,
@@ -1227,10 +1233,14 @@ async function startServer() {
       const waRow = await db.queryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM whatsapp_rewards WHERE status = 'pending'`,
       );
+      const chatRow = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM chat_messages WHERE sender_role = 'user' AND is_read_by_admin = 0`,
+      );
       res.json({
         pending_deposits: Number(depRow?.cnt || 0),
         pending_withdrawals: Number(withRow?.cnt || 0),
         pending_whatsapp: Number(waRow?.cnt || 0),
+        unread_chats: Number(chatRow?.cnt || 0),
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to load pending counts.' });
@@ -1262,7 +1272,7 @@ async function startServer() {
       const totalPages = Math.max(1, Math.ceil(total / perPage));
 
       const users = await db.query<Record<string, any>>(
-        `SELECT id, full_name, mobile, refer_code, referred_by_id, role, is_banned, deposit_balance, wallet_balance,
+        `SELECT id, full_name, mobile, refer_code, referred_by_id, role, is_banned, is_chat_blocked, deposit_balance, wallet_balance,
                 avatar_seed, withdraw_method_name, withdraw_account_number, withdraw_account_title, created_at
          FROM users ${whereSql}
          ORDER BY id DESC
@@ -1275,6 +1285,7 @@ async function startServer() {
           ...u,
           id: Number(u.id),
           is_banned: Boolean(Number(u.is_banned || 0)),
+          is_chat_blocked: Boolean(Number(u.is_chat_blocked || 0)),
           deposit_balance: Number(u.deposit_balance || 0),
           wallet_balance: Number(u.wallet_balance || 0),
         })),
@@ -1397,6 +1408,7 @@ async function startServer() {
       await db.execute('UPDATE users SET is_banned = 1, updated_at = ? WHERE id = ?', [toSqlDate(), targetId]);
       // Immediately force logout across all devices/sessions
       await db.execute('DELETE FROM sessions WHERE user_id = ? AND admin_actor_id IS NULL', [targetId]);
+      chatHub.broadcastChatStatus(targetId, { is_banned: true });
       res.json({ ok: true, is_banned: true, message: `${target.full_name} has been banned and logged out.` });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Could not ban user.' });
@@ -1413,9 +1425,53 @@ async function startServer() {
       const target = await db.queryOne<Record<string, any>>('SELECT id, full_name FROM users WHERE id = ?', [targetId]);
       if (!target) return res.status(404).json({ error: 'User not found.' });
       await db.execute('UPDATE users SET is_banned = 0, updated_at = ? WHERE id = ?', [toSqlDate(), targetId]);
+      chatHub.broadcastChatStatus(targetId, { is_banned: false });
       res.json({ ok: true, is_banned: false, message: `${target.full_name} has been unbanned.` });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Could not unban user.' });
+    }
+  });
+
+  app.post('/api/admin/users/:id/chat-block', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const targetId = Number(req.params.id);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        return res.status(400).json({ error: 'Invalid user ID.' });
+      }
+      const db = getDb();
+      const target = await db.queryOne<Record<string, any>>(
+        'SELECT id, role, full_name FROM users WHERE id = ?',
+        [targetId],
+      );
+      if (!target) return res.status(404).json({ error: 'User not found.' });
+      if (target.role === 'admin' || req.realUser?.id === targetId) {
+        return res.status(400).json({ error: 'Administrator accounts cannot be chat blocked.' });
+      }
+      await db.execute('UPDATE users SET is_chat_blocked = 1, updated_at = ? WHERE id = ?', [toSqlDate(), targetId]);
+      chatHub.broadcastChatStatus(targetId, { is_chat_blocked: true });
+      res.json({ ok: true, is_chat_blocked: true, message: `${target.full_name} has been blocked from live chat.` });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not block user chat.' });
+    }
+  });
+
+  app.post('/api/admin/users/:id/chat-unblock', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const targetId = Number(req.params.id);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        return res.status(400).json({ error: 'Invalid user ID.' });
+      }
+      const db = getDb();
+      const target = await db.queryOne<Record<string, any>>(
+        'SELECT id, full_name FROM users WHERE id = ?',
+        [targetId],
+      );
+      if (!target) return res.status(404).json({ error: 'User not found.' });
+      await db.execute('UPDATE users SET is_chat_blocked = 0, updated_at = ? WHERE id = ?', [toSqlDate(), targetId]);
+      chatHub.broadcastChatStatus(targetId, { is_chat_blocked: false });
+      res.json({ ok: true, is_chat_blocked: false, message: `${target.full_name} can now use live chat again.` });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not unblock user chat.' });
     }
   });
 
@@ -2264,33 +2320,496 @@ async function startServer() {
     }
   });
 
+  // =====================================================================
+  // LIVE SUPPORT CHAT ROUTES (USER + ADMIN + PHOTOS + REACTIONS + WS)
+  // =====================================================================
+  const ALLOWED_CHAT_REACTIONS = new Set(['❤️', '👍', '😂', '😮', '🙏', '🔥']);
+  const CHAT_UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'chat-uploads');
+
+  const isSafeChatMediaUrl = (url: string | null | undefined): boolean => {
+    if (!url) return false;
+    const trimmed = url.trim();
+    if (/^\/api\/chat\/media\/[a-zA-Z0-9._-]+$/.test(trimmed)) return true;
+    return isSafeImageUrl(trimmed);
+  };
+
+  const parseReactionsJson = (raw: unknown): Record<string, number[]> => {
+    if (!raw || typeof raw !== 'string') return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out: Record<string, number[]> = {};
+      for (const [emoji, ids] of Object.entries(parsed)) {
+        if (!ALLOWED_CHAT_REACTIONS.has(emoji) || !Array.isArray(ids)) continue;
+        const cleanIds = Array.from(
+          new Set(ids.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)),
+        );
+        if (cleanIds.length > 0) {
+          out[emoji] = cleanIds;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  };
+
+  const toChatDto = (r: Record<string, any>): ChatMessageDto => ({
+    id: Number(r.id),
+    conversation_user_id: Number(r.conversation_user_id),
+    sender_id: Number(r.sender_id),
+    sender_role: r.sender_role === 'admin' ? 'admin' : 'user',
+    message: String(r.message || ''),
+    image_url: r.image_url ? String(r.image_url) : null,
+    reactions: parseReactionsJson(r.reactions_json),
+    is_read_by_admin: Boolean(Number(r.is_read_by_admin || 0)),
+    is_read_by_user: Boolean(Number(r.is_read_by_user || 0)),
+    created_at: String(r.created_at || ''),
+  });
+
+  app.get('/api/chat/media/:filename', (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9._-]+$/.test(filename)) {
+      return res.status(400).json({ error: 'Invalid media filename.' });
+    }
+    const fullPath = path.resolve(CHAT_UPLOADS_DIR, filename);
+    if (!fullPath.startsWith(CHAT_UPLOADS_DIR + path.sep) || !fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'Photo not found.' });
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.gif'
+            ? 'image/gif'
+            : 'image/jpeg';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    return res.sendFile(fullPath);
+  });
+
+  app.post(
+    '/api/chat/upload-photo',
+    requireAuth,
+    (req, res, next) => {
+      upload.single('image')(req, res, (err: any) => {
+        if (err) return res.status(400).json({ error: err.message || 'Invalid image upload.' });
+        next();
+      });
+    },
+    async (req: AuthedRequest, res) => {
+      try {
+        const isAdminActor = req.realUser?.role === 'admin' && !req.adminActorId;
+        if (!isAdminActor && req.currentUser?.is_chat_blocked) {
+          return res.status(403).json({
+            error: 'Your live chat access has been blocked by the administrator.',
+            chat_blocked: true,
+          });
+        }
+        if (!req.file) {
+          return res.status(400).json({ error: 'Please select a photo to upload.' });
+        }
+
+        const apiKey = (await getSetting('imgbb_api_key')).trim();
+        if (apiKey) {
+          try {
+            const form = new URLSearchParams();
+            form.append('key', apiKey);
+            form.append('image', req.file.buffer.toString('base64'));
+            const response = await fetch('https://api.imgbb.com/1/upload', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: form.toString(),
+            });
+            const payload = (await response.json()) as any;
+            if (response.ok && payload?.success && payload?.data?.url) {
+              return res.json({ url: String(payload.data.url) });
+            }
+          } catch {
+            // fallback gracefully to local chat storage
+          }
+        }
+
+        fs.mkdirSync(CHAT_UPLOADS_DIR, { recursive: true });
+        const mime = String(req.file.mimetype || '').toLowerCase();
+        const ext = mime.includes('png')
+          ? '.png'
+          : mime.includes('webp')
+            ? '.webp'
+            : mime.includes('gif')
+              ? '.gif'
+              : '.jpg';
+        const filename = `chat-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+        const dest = path.join(CHAT_UPLOADS_DIR, filename);
+        fs.writeFileSync(dest, req.file.buffer);
+        return res.json({ url: `/api/chat/media/${filename}` });
+      } catch (err: any) {
+        res.status(500).json({ error: err.message || 'Could not upload photo.' });
+      }
+    },
+  );
+
+  app.get('/api/chat/unread-count', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const u = await db.queryOne<{ is_chat_blocked: number }>('SELECT is_chat_blocked FROM users WHERE id = ?', [userId]);
+      const cnt = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM chat_messages WHERE conversation_user_id = ? AND sender_role = 'admin' AND is_read_by_user = 0`,
+        [userId],
+      );
+      res.json({
+        unread_count: Number(cnt?.cnt || 0),
+        is_chat_blocked: Boolean(Number(u?.is_chat_blocked || 0)),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to check chat status.' });
+    }
+  });
+
+  app.get('/api/chat/messages', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const u = await db.queryOne<{ is_chat_blocked: number }>('SELECT is_chat_blocked FROM users WHERE id = ?', [userId]);
+      await db.execute(
+        `UPDATE chat_messages SET is_read_by_user = 1 WHERE conversation_user_id = ? AND sender_role = 'admin' AND is_read_by_user = 0`,
+        [userId],
+      );
+      const rows = await db.query<Record<string, any>>(
+        `SELECT * FROM chat_messages WHERE conversation_user_id = ? ORDER BY id DESC LIMIT 150`,
+        [userId],
+      );
+      res.json({
+        messages: rows.reverse().map(toChatDto),
+        is_chat_blocked: Boolean(Number(u?.is_chat_blocked || 0)),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load live chat messages.' });
+    }
+  });
+
+  app.post('/api/chat/messages', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const fresh = await db.queryOne<Record<string, any>>(
+        'SELECT id, is_banned, is_chat_blocked FROM users WHERE id = ?',
+        [userId],
+      );
+      if (!fresh) return res.status(404).json({ error: 'Account not found.' });
+      if (Boolean(Number(fresh.is_chat_blocked || 0))) {
+        return res.status(403).json({
+          error: 'Your live chat access has been blocked by the administrator.',
+          chat_blocked: true,
+        });
+      }
+
+      const text = String(req.body?.message || '').trim();
+      const rawImageUrl = String(req.body?.image_url || '').trim();
+      if (rawImageUrl && !isSafeChatMediaUrl(rawImageUrl)) {
+        return res.status(400).json({ error: 'Invalid photo URL.' });
+      }
+      if (!text && !rawImageUrl) {
+        return res.status(400).json({ error: 'Please write a message or attach a photo.' });
+      }
+      if (text.length > 1500) {
+        return res.status(400).json({ error: 'Message is too long (maximum 1500 characters).' });
+      }
+
+      const nowStr = toSqlDate();
+      const ins = await db.execute(
+        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, is_read_by_admin, is_read_by_user, created_at)
+         VALUES (?, ?, 'user', ?, ?, NULL, 0, 1, ?)`,
+        [userId, userId, text, rawImageUrl || null, nowStr],
+      );
+      const row = await db.queryOne<Record<string, any>>('SELECT * FROM chat_messages WHERE id = ?', [ins.insertId]);
+      const dto = toChatDto(row!);
+      chatHub.broadcastChatMessage(dto);
+      chatHub.broadcastAdminThreadsDirty();
+      res.status(201).json({ message: dto });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not send message.' });
+    }
+  });
+
+  app.post('/api/chat/messages/:id/react', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const msgId = Number(req.params.id);
+      if (!Number.isInteger(msgId) || msgId <= 0) {
+        return res.status(400).json({ error: 'Invalid message ID.' });
+      }
+      const emoji = String(req.body?.emoji || '').trim();
+      if (!ALLOWED_CHAT_REACTIONS.has(emoji)) {
+        return res.status(400).json({ error: 'Unsupported reaction emoji.' });
+      }
+
+      const db = getDb();
+      const msg = await db.queryOne<Record<string, any>>(
+        'SELECT id, conversation_user_id, reactions_json FROM chat_messages WHERE id = ?',
+        [msgId],
+      );
+      if (!msg) return res.status(404).json({ error: 'Message not found.' });
+
+      const isAdminActor = req.realUser?.role === 'admin' && !req.adminActorId;
+      if (!isAdminActor && Number(msg.conversation_user_id) !== req.currentUser!.id) {
+        return res.status(403).json({ error: 'You cannot react to this message.' });
+      }
+      if (!isAdminActor && req.currentUser?.is_chat_blocked) {
+        return res.status(403).json({
+          error: 'Your live chat access has been blocked by the administrator.',
+          chat_blocked: true,
+        });
+      }
+
+      const actorId = isAdminActor ? req.realUser!.id : req.currentUser!.id;
+      const reactions = parseReactionsJson(msg.reactions_json);
+      const currentList = reactions[emoji] || [];
+      if (currentList.includes(actorId)) {
+        const nextList = currentList.filter((id) => id !== actorId);
+        if (nextList.length > 0) {
+          reactions[emoji] = nextList;
+        } else {
+          delete reactions[emoji];
+        }
+      } else {
+        reactions[emoji] = [...currentList, actorId];
+      }
+
+      const jsonStr = Object.keys(reactions).length > 0 ? JSON.stringify(reactions) : null;
+      await db.execute('UPDATE chat_messages SET reactions_json = ? WHERE id = ?', [jsonStr, msgId]);
+
+      chatHub.broadcastChatReaction({
+        messageId: msgId,
+        conversation_user_id: Number(msg.conversation_user_id),
+        reactions,
+      });
+
+      res.json({ reactions });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not update reaction.' });
+    }
+  });
+
+  app.get('/api/admin/chat/threads', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const db = getDb();
+      const search = String(req.query.search || '').trim();
+      let whereSql = `WHERE role != 'admin'`;
+      const params: any[] = [];
+      if (search) {
+        whereSql += ' AND (full_name LIKE ? OR mobile LIKE ? OR refer_code LIKE ?)';
+        const like = `%${search}%`;
+        params.push(like, like, like);
+      }
+
+      const users = await db.query<Record<string, any>>(
+        `SELECT id, full_name, mobile, refer_code, avatar_seed, role, is_banned, is_chat_blocked
+         FROM users ${whereSql}
+         ORDER BY id DESC
+         LIMIT 200`,
+        params,
+      );
+
+      const chatStats = await db.query<Record<string, any>>(
+        `SELECT
+           conversation_user_id,
+           MAX(id) AS last_id,
+           SUM(CASE WHEN sender_role = 'user' AND is_read_by_admin = 0 THEN 1 ELSE 0 END) AS unread_count
+         FROM chat_messages
+         GROUP BY conversation_user_id`,
+      );
+
+      const lastIds = chatStats.map((s) => Number(s.last_id)).filter((n) => n > 0);
+      const lastMsgMap = new Map<number, Record<string, any>>();
+      if (lastIds.length > 0) {
+        const placeholders = lastIds.map(() => '?').join(',');
+        const lastMsgs = await db.query<Record<string, any>>(
+          `SELECT id, conversation_user_id, sender_role, message, image_url, created_at FROM chat_messages WHERE id IN (${placeholders})`,
+          lastIds,
+        );
+        for (const m of lastMsgs) {
+          lastMsgMap.set(Number(m.conversation_user_id), m);
+        }
+      }
+
+      const statsMap = new Map<number, { unread_count: number }>();
+      for (const s of chatStats) {
+        statsMap.set(Number(s.conversation_user_id), {
+          unread_count: Number(s.unread_count || 0),
+        });
+      }
+
+      const threads = users.map((u) => {
+        const uid = Number(u.id);
+        const st = statsMap.get(uid);
+        const last = lastMsgMap.get(uid);
+        const previewText = last
+          ? String(last.message || '').trim() || (last.image_url ? '📷 Photo' : '')
+          : null;
+        return {
+          user_id: uid,
+          full_name: String(u.full_name || ''),
+          mobile: String(u.mobile || ''),
+          refer_code: String(u.refer_code || ''),
+          avatar_seed: String(u.avatar_seed || uid),
+          role: u.role === 'admin' ? 'admin' : 'user',
+          is_banned: Boolean(Number(u.is_banned || 0)),
+          is_chat_blocked: Boolean(Number(u.is_chat_blocked || 0)),
+          online: chatHub.isUserOnline(uid),
+          unread_count: st?.unread_count || 0,
+          last_message: previewText,
+          last_sender_role: last ? (last.sender_role === 'admin' ? 'admin' : 'user') : null,
+          last_message_at: last ? String(last.created_at || '') : null,
+        };
+      });
+
+      threads.sort((a, b) => {
+        if (b.unread_count !== a.unread_count) return b.unread_count - a.unread_count;
+        if (a.last_message_at && b.last_message_at) {
+          return b.last_message_at.localeCompare(a.last_message_at);
+        }
+        if (a.last_message_at) return -1;
+        if (b.last_message_at) return 1;
+        return Number(b.online) - Number(a.online) || b.user_id - a.user_id;
+      });
+
+      res.json({ threads });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load live chat threads.' });
+    }
+  });
+
+  app.get('/api/admin/chat/threads/:userId', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const targetId = Number(req.params.userId);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        return res.status(400).json({ error: 'Invalid user ID.' });
+      }
+      const db = getDb();
+      const target = await db.queryOne<Record<string, any>>('SELECT * FROM users WHERE id = ?', [targetId]);
+      if (!target) return res.status(404).json({ error: 'User not found.' });
+
+      await db.execute(
+        `UPDATE chat_messages SET is_read_by_admin = 1 WHERE conversation_user_id = ? AND sender_role = 'user' AND is_read_by_admin = 0`,
+        [targetId],
+      );
+      const rows = await db.query<Record<string, any>>(
+        `SELECT * FROM chat_messages WHERE conversation_user_id = ? ORDER BY id DESC LIMIT 200`,
+        [targetId],
+      );
+      chatHub.broadcastAdminThreadsDirty();
+
+      res.json({
+        user: sanitizeUser(target),
+        online: chatHub.isUserOnline(targetId),
+        messages: rows.reverse().map(toChatDto),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load chat conversation.' });
+    }
+  });
+
+  app.post('/api/admin/chat/threads/:userId/reply', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const targetId = Number(req.params.userId);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        return res.status(400).json({ error: 'Invalid user ID.' });
+      }
+      const db = getDb();
+      const target = await db.queryOne<Record<string, any>>('SELECT id FROM users WHERE id = ?', [targetId]);
+      if (!target) return res.status(404).json({ error: 'User not found.' });
+
+      const text = String(req.body?.message || '').trim();
+      const rawImageUrl = String(req.body?.image_url || '').trim();
+      if (rawImageUrl && !isSafeChatMediaUrl(rawImageUrl)) {
+        return res.status(400).json({ error: 'Invalid photo URL.' });
+      }
+      if (!text && !rawImageUrl) {
+        return res.status(400).json({ error: 'Please write a message or attach a photo.' });
+      }
+      if (text.length > 1500) {
+        return res.status(400).json({ error: 'Message is too long (maximum 1500 characters).' });
+      }
+
+      const nowStr = toSqlDate();
+      await db.execute(
+        `UPDATE chat_messages SET is_read_by_admin = 1 WHERE conversation_user_id = ? AND sender_role = 'user' AND is_read_by_admin = 0`,
+        [targetId],
+      );
+      const ins = await db.execute(
+        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, is_read_by_admin, is_read_by_user, created_at)
+         VALUES (?, ?, 'admin', ?, ?, NULL, 1, 0, ?)`,
+        [targetId, req.realUser!.id, text, rawImageUrl || null, nowStr],
+      );
+      const row = await db.queryOne<Record<string, any>>('SELECT * FROM chat_messages WHERE id = ?', [ins.insertId]);
+      const dto = toChatDto(row!);
+      chatHub.broadcastChatMessage(dto);
+      chatHub.broadcastAdminThreadsDirty();
+      res.status(201).json({ message: dto });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not send reply.' });
+    }
+  });
+
   // Return JSON 404 for unknown API paths
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  // Vite dev server or production static files
-  const isProd = process.env.NODE_ENV === 'production';
+  // Global Express JSON error handler so unhandled route/body errors never crash or leak raw stack traces
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[HOOR-2027] Express error:', err?.message || err);
+    if (res.headersSent) return;
+    res.status(Number(err?.statusCode || err?.status) || 500).json({
+      error: err?.message || 'Internal server error.',
+    });
+  });
+
+  // Vite dev server or production static files (compiled dist-server automatically runs in production mode)
+  const isRunningCompiled = Boolean(
+    process.argv[1]?.replace(/\\/g, '/').includes('dist-server'),
+  );
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    (isRunningCompiled && fs.existsSync(distPath));
+
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
+    const publicPath = path.resolve(process.cwd(), 'public');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
+    }
+    if (fs.existsSync(publicPath)) {
+      app.use(express.static(publicPath));
+    }
+    if (fs.existsSync(distPath)) {
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
   }
 
-  const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`[HOOR-2027] Server running on http://localhost:${port}`);
-  });
+  const rawPort = process.env.PORT;
+  if (rawPort && !/^\d+$/.test(rawPort)) {
+    httpServer.listen(rawPort, () => {
+      console.log(`[HOOR-2027] Server listening on socket ${rawPort}`);
+    });
+  } else {
+    const port = Number(rawPort || 3000);
+    httpServer.listen(port, '0.0.0.0', () => {
+      console.log(`[HOOR-2027] Server running on http://localhost:${port}`);
+    });
+  }
 }
 
 function safeJsonParse(str: string): Record<string, any> | null {

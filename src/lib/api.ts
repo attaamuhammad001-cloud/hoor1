@@ -72,6 +72,16 @@ export async function uploadImageToImgBB(file: File): Promise<string> {
   return res.url;
 }
 
+export async function uploadChatPhoto(file: File): Promise<string> {
+  const formData = new FormData();
+  formData.append('image', file);
+  const res = await api<{ url: string }>('/api/chat/upload-photo', {
+    method: 'POST',
+    body: formData,
+  });
+  return res.url;
+}
+
 export function formatPKR(value: number | string | null | undefined, withDecimals = false): string {
   const num = Number(value || 0);
   if (!Number.isFinite(num)) return 'Rs 0';

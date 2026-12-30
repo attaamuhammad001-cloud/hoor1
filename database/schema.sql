@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS users (
   refer_code VARCHAR(24) NOT NULL UNIQUE,
   referred_by_id INT NULL,
   role VARCHAR(20) NOT NULL DEFAULT 'user',
+  is_banned TINYINT(1) NOT NULL DEFAULT 0,
+  is_chat_blocked TINYINT(1) NOT NULL DEFAULT 0,
   deposit_balance DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   wallet_balance DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   avatar_seed VARCHAR(64) NOT NULL,
@@ -168,4 +170,32 @@ CREATE TABLE IF NOT EXISTS promo_redemptions (
 CREATE TABLE IF NOT EXISTS settings (
   setting_key VARCHAR(80) PRIMARY KEY,
   setting_value TEXT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS whatsapp_rewards (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  screenshot_url VARCHAR(500) NOT NULL,
+  reward_amount DECIMAL(14,2) NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'pending',
+  admin_note VARCHAR(255) NULL,
+  created_at DATETIME NOT NULL,
+  reviewed_at DATETIME NULL,
+  INDEX idx_wa_rewards_user (user_id),
+  INDEX idx_wa_rewards_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  conversation_user_id INT NOT NULL,
+  sender_id INT NOT NULL,
+  sender_role VARCHAR(20) NOT NULL,
+  message TEXT NOT NULL,
+  image_url VARCHAR(500) NULL,
+  reactions_json TEXT NULL,
+  is_read_by_admin TINYINT(1) NOT NULL DEFAULT 0,
+  is_read_by_user TINYINT(1) NOT NULL DEFAULT 0,
+  created_at DATETIME NOT NULL,
+  INDEX idx_chat_conv (conversation_user_id, id),
+  INDEX idx_chat_unread_admin (is_read_by_admin, sender_role)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -19,6 +19,7 @@ import { useGlobalButtonMorph } from './components/MorphButton';
 import { PakAnimatedBackground } from './components/PakAnimatedBackground';
 import { WelcomePopupModal } from './components/WelcomePopupModal';
 import { WhatsAppRewardModal } from './components/WhatsAppRewardModal';
+import { LiveChatWidget } from './components/LiveChatWidget';
 import { AuthPage } from './pages/AuthPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { PlansPage } from './pages/PlansPage';
@@ -70,6 +71,7 @@ export default function App() {
   const [rewardModalOpen, setRewardModalOpen] = useState(false);
   const [rewardStatus, setRewardStatus] = useState<'none' | 'pending' | 'approved' | 'rejected'>('none');
   const [welcomeShown, setWelcomeShown] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
 
   useGlobalButtonMorph();
 
@@ -97,10 +99,12 @@ export default function App() {
       try {
         const me = await api<{
           user: User;
+          token?: string | null;
           is_impersonating: boolean;
           admin_user: User | null;
           settings: PublicSettings;
         }>('/api/auth/me');
+        if (me.token) setAuthToken(me.token);
         setUser(me.user);
         setIsImpersonating(Boolean(me.is_impersonating));
         setAdminUser(me.admin_user || null);
@@ -188,6 +192,7 @@ export default function App() {
     }
     setAuthToken(null);
     setUser(null);
+    setChatOpen(false);
     setIsImpersonating(false);
     setAdminUser(null);
     setRoute('dashboard');
@@ -298,6 +303,17 @@ export default function App() {
         onStatusChange={setRewardStatus}
       />
 
+      {route !== 'admin' && (
+        <LiveChatWidget
+          user={user}
+          settings={settings}
+          open={chatOpen}
+          onOpenChange={setChatOpen}
+          onUserUpdate={setUser}
+          notify={notify}
+        />
+      )}
+
       {/* Admin Impersonation Bar (z-50) */}
       {isImpersonating && (
         <div className="sticky top-0 z-50 flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-gradient-to-r from-amber-100 via-sky-50 to-emerald-50 px-4 py-2 text-xs shadow-sm">
@@ -389,7 +405,13 @@ export default function App() {
                 notify={notify}
               />
             )}
-            {route === 'support' && <SupportPage settings={settings} onNavigate={handleNavigate} />}
+            {route === 'support' && (
+              <SupportPage
+                settings={settings}
+                onNavigate={handleNavigate}
+                onOpenLiveChat={() => setChatOpen(true)}
+              />
+            )}
             {route === 'admin' && isAdmin && !isImpersonating && (
               <AdminPanel
                 settings={settings}

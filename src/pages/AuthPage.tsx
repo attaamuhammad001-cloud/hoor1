@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
@@ -12,6 +12,8 @@ import {
   EyeOff,
   Phone,
   ShieldCheck,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
@@ -39,6 +41,10 @@ import type { MorphButtonStatus } from '../components/MorphButton';
 import { PakAnimatedBackground } from '../components/PakAnimatedBackground';
 
 const REF_STORAGE_KEY = 'hoor_silent_ref_code';
+const LOGIN_VOICE_URL =
+  '/assets/aistudio/ElevenLabs_2026-12-30T08_04_15_Roger_-_Laid-Back__Casual__Resonant_pre_s50_sim75_v4_47c512a6.mp3';
+const REGISTER_VOICE_URL =
+  '/assets/aistudio/ElevenLabs_2026-12-30T08_01_49_Roger_-_Laid-Back__Casual__Resonant_pre_s50_sim75_v4_33ecbd9a.mp3';
 
 function getPasswordStrength(pw: string): { score: number; label: string; color: string; bar: string } {
   if (!pw) return { score: 0, label: '', color: 'text-[#6A82A6]', bar: 'bg-[#DCE8F6]' };
@@ -104,6 +110,12 @@ export function AuthPage({
   const [btnStatus, setBtnStatus] = useState<MorphButtonStatus>('idle');
   const [error, setError] = useState('');
   const [bannedModalMsg, setBannedModalMsg] = useState<string>(initialBannedMessage || '');
+  const [voiceMuted, setVoiceMuted] = useState(false);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceMutedRef = useRef(voiceMuted);
+  voiceMutedRef.current = voiceMuted;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
 
   useEffect(() => {
     if (initialBannedMessage) {
@@ -124,6 +136,69 @@ export function AuthPage({
     } catch {
       // ignore storage errors
     }
+  }, []);
+
+  // Play real Urdu MP3 voice guide matching current mode (Login vs Sign Up)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const targetSrc = mode === 'register' ? REGISTER_VOICE_URL : LOGIN_VOICE_URL;
+
+    if (!voiceAudioRef.current) {
+      voiceAudioRef.current = new Audio();
+      voiceAudioRef.current.preload = 'auto';
+    }
+    const audio = voiceAudioRef.current;
+    audio.pause();
+    audio.currentTime = 0;
+
+    if (voiceMuted) {
+      return;
+    }
+
+    audio.src = targetSrc;
+    let gestureRetryAttached = false;
+
+    const removeGestureListeners = () => {
+      if (!gestureRetryAttached) return;
+      gestureRetryAttached = false;
+      window.removeEventListener('pointerdown', retryPlayOnGesture);
+      window.removeEventListener('keydown', retryPlayOnGesture);
+    };
+
+    const retryPlayOnGesture = () => {
+      removeGestureListeners();
+      if (voiceMutedRef.current || !voiceAudioRef.current) return;
+      const desired = modeRef.current === 'register' ? REGISTER_VOICE_URL : LOGIN_VOICE_URL;
+      if (voiceAudioRef.current.src.indexOf(desired) === -1) {
+        voiceAudioRef.current.src = desired;
+      }
+      voiceAudioRef.current.currentTime = 0;
+      void voiceAudioRef.current.play().catch(() => {});
+    };
+
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        gestureRetryAttached = true;
+        window.addEventListener('pointerdown', retryPlayOnGesture, { once: true });
+        window.addEventListener('keydown', retryPlayOnGesture, { once: true });
+      });
+    }
+
+    return () => {
+      removeGestureListeners();
+      audio.pause();
+    };
+  }, [mode, voiceMuted]);
+
+  useEffect(() => {
+    return () => {
+      if (voiceAudioRef.current) {
+        voiceAudioRef.current.pause();
+        voiceAudioRef.current.src = '';
+        voiceAudioRef.current = null;
+      }
+    };
   }, []);
 
   const strength = useMemo(() => getPasswordStrength(password), [password]);
@@ -339,14 +414,37 @@ export function AuthPage({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={() => switchMode(mode === 'login' ? 'register' : 'login')}
-          className="inline-flex min-h-[42px] shrink-0 items-center gap-2 whitespace-nowrap rounded-2xl border border-[#0B409C]/15 bg-white/95 px-4 text-xs font-extrabold text-[#0A1F44] shadow-[0_8px_20px_-10px_rgba(10,31,68,0.22)] transition hover:border-emerald-500/50 hover:text-emerald-700 sm:text-sm"
-        >
-          <CrescentStarMark size={16} />
-          <span>{mode === 'login' ? 'Register' : 'Sign In'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-no-morph="true"
+            onClick={() => {
+              if (voiceMuted) {
+                setVoiceMuted(false);
+              } else {
+                setVoiceMuted(true);
+              }
+            }}
+            aria-label={voiceMuted ? 'Unmute voice guide' : 'Mute voice guide'}
+            className="inline-flex min-h-[42px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-2xl border border-[#0B409C]/15 bg-white/95 px-3 text-xs font-extrabold text-[#0A1F44] shadow-[0_8px_20px_-10px_rgba(10,31,68,0.22)] transition hover:border-emerald-500/50"
+          >
+            {voiceMuted ? (
+              <VolumeX className="h-4 w-4 text-rose-600" />
+            ) : (
+              <Volume2 className="h-4 w-4 text-emerald-600" />
+            )}
+            <span className="hidden sm:inline">{voiceMuted ? 'Muted' : 'Voice'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => switchMode(mode === 'login' ? 'register' : 'login')}
+            className="inline-flex min-h-[42px] shrink-0 items-center gap-2 whitespace-nowrap rounded-2xl border border-[#0B409C]/15 bg-white/95 px-4 text-xs font-extrabold text-[#0A1F44] shadow-[0_8px_20px_-10px_rgba(10,31,68,0.22)] transition hover:border-emerald-500/50 hover:text-emerald-700 sm:text-sm"
+          >
+            <CrescentStarMark size={16} />
+            <span>{mode === 'login' ? 'Register' : 'Sign In'}</span>
+          </button>
+        </div>
       </header>
 
       {/* Main Centered Experience */}

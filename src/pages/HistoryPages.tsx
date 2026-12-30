@@ -773,9 +773,11 @@ export function BindAccountPage({
 export function SupportPage({
   settings,
   onNavigate,
+  onOpenLiveChat,
 }: {
   settings: PublicSettings;
   onNavigate: (route: AppRoute) => void;
+  onOpenLiveChat?: () => void;
 }) {
   return (
     <div className="mx-auto max-w-xl space-y-5 pb-6">
@@ -796,6 +798,15 @@ export function SupportPage({
             <Icon3DHeadset size={68} />
           </div>
           <h2 className="text-lg font-extrabold text-[#0A1F44]">{settings.site_name} Support</h2>
+          {onOpenLiveChat && (
+            <button
+              type="button"
+              onClick={onOpenLiveChat}
+              className="hoor-btn-emerald min-h-[48px] w-full rounded-2xl px-5 text-sm font-extrabold"
+            >
+              Open Live Support Chat
+            </button>
+          )}
           {settings.support_info ? (
             <div className="space-y-3">
               <p className="whitespace-pre-line rounded-2xl border border-[#0B409C]/12 bg-[#F6FAFF] p-4 text-sm font-medium text-[#0A1F44]">
@@ -805,7 +816,7 @@ export function SupportPage({
             </div>
           ) : (
             <p className="text-sm text-[#546E94]">
-              The Administrator can add official support contact details from Admin Panel → Settings.
+              Chat directly with our official Support Team using Live Support Chat above.
             </p>
           )}
         </div>

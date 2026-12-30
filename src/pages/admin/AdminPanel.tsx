@@ -8,6 +8,7 @@ import {
   ArrowUpCircle,
   Crown,
   Gift,
+  Headphones,
   Landmark,
   LayoutDashboard,
   Layers,
@@ -20,6 +21,9 @@ import {
 } from 'lucide-react';
 import type { AdminTab, AppRoute, PublicSettings } from '../../types';
 import { api, HOOR_LOGO_PATH } from '../../lib/api';
+import { playChatReceiveSound } from '../../lib/chatSounds';
+import { useChatSocket } from '../../lib/useChatSocket';
+import { AdminLiveChatTab } from './AdminLiveChatTab';
 import {
   AdminDepositsTab,
   AdminOverviewTab,
@@ -44,6 +48,7 @@ const SIDEBAR_ITEMS: Array<{
 }> = [
   { key: 'overview', label: 'Overview', desc: 'Accounting totals', icon: <LayoutDashboard className="h-4 w-4" /> },
   { key: 'users', label: 'Users', desc: 'Cards, ban & teams', icon: <Users className="h-4 w-4" /> },
+  { key: 'live-chat', label: 'Live Chat', desc: 'Support, block & login', icon: <Headphones className="h-4 w-4" /> },
   { key: 'deposits', label: 'Deposits', desc: 'Review & approve', icon: <ArrowDownCircle className="h-4 w-4" /> },
   { key: 'withdrawals', label: 'Withdrawals', desc: 'Payouts & refunds', icon: <ArrowUpCircle className="h-4 w-4" /> },
   { key: 'plans', label: 'Plans', desc: 'NFT investment plans', icon: <Layers className="h-4 w-4" /> },
@@ -74,6 +79,7 @@ export function AdminPanel({
     pending_deposits: 0,
     pending_withdrawals: 0,
     pending_whatsapp: 0,
+    unread_chats: 0,
   });
 
   const refreshPendingCounts = useCallback(async () => {
@@ -82,11 +88,13 @@ export function AdminPanel({
         pending_deposits: number;
         pending_withdrawals: number;
         pending_whatsapp?: number;
+        unread_chats?: number;
       }>('/api/admin/pending-counts');
       setPendingCounts({
         pending_deposits: Number(res.pending_deposits || 0),
         pending_withdrawals: Number(res.pending_withdrawals || 0),
         pending_whatsapp: Number(res.pending_whatsapp || 0),
+        unread_chats: Number(res.unread_chats || 0),
       });
     } catch {
       // ignore silently
@@ -101,6 +109,19 @@ export function AdminPanel({
     return () => clearInterval(timer);
   }, [refreshPendingCounts]);
 
+  useChatSocket({
+    enabled: tab !== 'live-chat',
+    identityKey: 'admin-badge-listener',
+    onEvent: (evt) => {
+      if (evt.type === 'chat:message' && evt.message.sender_role === 'user') {
+        playChatReceiveSound();
+        void refreshPendingCounts();
+      } else if (evt.type === 'chat:threads_dirty') {
+        void refreshPendingCounts();
+      }
+    },
+  });
+
   const selectTab = (next: AdminTab) => {
     setTab(next);
     setDrawerOpen(false);
@@ -112,12 +133,14 @@ export function AdminPanel({
   const totalPending =
     pendingCounts.pending_deposits +
     pendingCounts.pending_withdrawals +
-    pendingCounts.pending_whatsapp;
+    pendingCounts.pending_whatsapp +
+    pendingCounts.unread_chats;
 
   const badgeForTab = (key: AdminTab) => {
     if (key === 'deposits') return pendingCounts.pending_deposits;
     if (key === 'withdrawals') return pendingCounts.pending_withdrawals;
     if (key === 'whatsapp-screenshots') return pendingCounts.pending_whatsapp;
+    if (key === 'live-chat') return pendingCounts.unread_chats;
     return 0;
   };
 
@@ -287,6 +310,13 @@ export function AdminPanel({
           >
             {tab === 'overview' && <AdminOverviewTab notify={notify} />}
             {tab === 'users' && <AdminUsersTab notify={notify} onLoginAs={onLoginAs} />}
+            {tab === 'live-chat' && (
+              <AdminLiveChatTab
+                notify={notify}
+                onLoginAs={onLoginAs}
+                onPendingChange={refreshPendingCounts}
+              />
+            )}
             {tab === 'deposits' && (
               <AdminDepositsTab notify={notify} onPendingChange={refreshPendingCounts} />
             )}

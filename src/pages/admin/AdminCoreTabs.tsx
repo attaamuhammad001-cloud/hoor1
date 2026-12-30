@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Eye,
   LogIn,
+  MessageSquareOff,
   Minus,
   Plus,
   Search,
@@ -108,6 +109,7 @@ export function AdminUsersTab({
   const [teamData, setTeamData] = useState<any | null>(null);
   const [loadingTeam, setLoadingTeam] = useState(false);
   const [banBusyId, setBanBusyId] = useState<number | null>(null);
+  const [chatBusyId, setChatBusyId] = useState<number | null>(null);
 
   // Simplified Balance Adjustment (NO reason field required!)
   const [adjBalanceType, setAdjBalanceType] = useState<'deposit' | 'wallet'>('deposit');
@@ -226,6 +228,27 @@ export function AdminUsersTab({
     }
   };
 
+  const handleToggleChatBlock = async (targetUser: { id: number; full_name: string; is_chat_blocked?: boolean }) => {
+    const currentlyBlocked = Boolean(targetUser.is_chat_blocked);
+    const endpoint = currentlyBlocked
+      ? `/api/admin/users/${targetUser.id}/chat-unblock`
+      : `/api/admin/users/${targetUser.id}/chat-block`;
+    setChatBusyId(targetUser.id);
+    try {
+      const res = await api<{ message: string; is_chat_blocked: boolean }>(endpoint, { method: 'POST' });
+      notify(res.message, 'success');
+      await loadUsers(page, search);
+      if (detailOpen && detailData?.user?.id === targetUser.id) {
+        const fresh = await api<any>(`/api/admin/users/${targetUser.id}`);
+        setDetailData(fresh);
+      }
+    } catch (err: any) {
+      notify(err.message || 'Could not update chat block status.', 'error');
+    } finally {
+      setChatBusyId(null);
+    }
+  };
+
   const pageNumbers = Array.from({ length: totalPages }, (_, i) => i + 1);
 
   return (
@@ -298,6 +321,12 @@ export function AdminUsersTab({
                           <span className="inline-flex items-center gap-0.5 rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
                             <Ban className="h-2.5 w-2.5" />
                             Banned
+                          </span>
+                        )}
+                        {Boolean(u.is_chat_blocked) && (
+                          <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
+                            <MessageSquareOff className="h-2.5 w-2.5" />
+                            Chat Blocked
                           </span>
                         )}
                       </div>
@@ -450,28 +479,43 @@ export function AdminUsersTab({
 
               <div className="flex flex-wrap items-center gap-2">
                 {detailData.user.role !== 'admin' && (
-                  <button
-                    type="button"
-                    disabled={banBusyId === detailData.user.id}
-                    onClick={() => void handleToggleBan(detailData.user)}
-                    className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-extrabold transition disabled:opacity-50 ${
-                      detailData.user.is_banned
-                        ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                        : 'border border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100'
-                    }`}
-                  >
-                    {detailData.user.is_banned ? (
-                      <>
-                        <ShieldCheck className="h-4 w-4" />
-                        <span>Unban User</span>
-                      </>
-                    ) : (
-                      <>
-                        <Ban className="h-4 w-4" />
-                        <span>Ban User</span>
-                      </>
-                    )}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={chatBusyId === detailData.user.id}
+                      onClick={() => void handleToggleChatBlock(detailData.user)}
+                      className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-extrabold transition disabled:opacity-50 ${
+                        detailData.user.is_chat_blocked
+                          ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          : 'border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                      }`}
+                    >
+                      <MessageSquareOff className="h-4 w-4" />
+                      <span>{detailData.user.is_chat_blocked ? 'Unblock Chat' : 'Block Chat'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={banBusyId === detailData.user.id}
+                      onClick={() => void handleToggleBan(detailData.user)}
+                      className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-extrabold transition disabled:opacity-50 ${
+                        detailData.user.is_banned
+                          ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          : 'border border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                      }`}
+                    >
+                      {detailData.user.is_banned ? (
+                        <>
+                          <ShieldCheck className="h-4 w-4" />
+                          <span>Unban User</span>
+                        </>
+                      ) : (
+                        <>
+                          <Ban className="h-4 w-4" />
+                          <span>Ban User</span>
+                        </>
+                      )}
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"

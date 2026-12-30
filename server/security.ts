@@ -136,6 +136,7 @@ export function sanitizeUser(row: Record<string, any> | null) {
     referred_by_id: row.referred_by_id ? Number(row.referred_by_id) : null,
     role: row.role === 'admin' ? 'admin' : 'user',
     is_banned: Boolean(Number(row.is_banned || 0)),
+    is_chat_blocked: Boolean(Number(row.is_chat_blocked || 0)),
     deposit_balance: Number(row.deposit_balance || 0),
     wallet_balance: Number(row.wallet_balance || 0),
     avatar_seed: String(row.avatar_seed || row.refer_code || row.id),
