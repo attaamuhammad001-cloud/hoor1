@@ -51,7 +51,12 @@ export function LiveChatPage({
   notify: (msg: string, type?: 'success' | 'error') => void;
 }) {
   const [waTab, setWaTab] = useState<'chats' | 'status'>('chats');
-  const [mobileView, setMobileView] = useState<'home' | 'chat'>('chat');
+  const [mobileView, setMobileView] = useState<'home' | 'chat'>('home');
+  const mobileViewRef = useRef<'home' | 'chat'>('home');
+
+  useEffect(() => {
+    mobileViewRef.current = mobileView;
+  }, [mobileView]);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(true);
@@ -225,7 +230,15 @@ export function LiveChatPage({
         if (msg.sender_role === 'admin') {
           setAdminTyping(false);
           playChatReceiveSound();
-          void api('/api/chat/mark-read', { method: 'POST' }).catch(() => {});
+          const isViewingChat =
+            mobileViewRef.current === 'chat' ||
+            (typeof window !== 'undefined' && window.innerWidth >= 1024);
+          if (isViewingChat) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === msg.id ? { ...m, is_read_by_user: true } : m)),
+            );
+            void api('/api/chat/mark-read', { method: 'POST' }).catch(() => {});
+          }
         }
         scrollToBottom(true);
       }
@@ -408,6 +421,11 @@ export function LiveChatPage({
   const openChatThread = () => {
     playChatTickSound();
     setMobileView('chat');
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.sender_role === 'admin' && !m.is_read_by_user ? { ...m, is_read_by_user: true } : m,
+      ),
+    );
     window.setTimeout(() => scrollToBottom(false), 60);
     void api('/api/chat/mark-read', { method: 'POST' }).catch(() => {});
   };

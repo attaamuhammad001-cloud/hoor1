@@ -433,8 +433,11 @@ export function AdminLiveChatTab({
       const uploadedUrl = await uploadChatPhoto(file);
       setStatusPhotoUrl(uploadedUrl);
     } catch (err: any) {
-      notify(err.message || 'Could not upload status photo.', 'error');
+      notify(err.message || 'Could not upload status photo to ImgBB.', 'error');
+      if (localUrl.startsWith('blob:')) URL.revokeObjectURL(localUrl);
       setStatusPreviewUrl(null);
+      setStatusPhotoUrl(null);
+      if (statusFileRef.current) statusFileRef.current.value = '';
     } finally {
       setUploadingStatusPhoto(false);
     }

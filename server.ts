@@ -215,7 +215,10 @@ async function buildPublicSettings() {
     whatsapp_channel_url: safeExternalUrl(s.whatsapp_channel_url),
     certificate_1_url: isSafeImageUrl(s.certificate_1_url) ? s.certificate_1_url.trim() : '',
     certificate_2_url: isSafeImageUrl(s.certificate_2_url) ? s.certificate_2_url.trim() : '',
-    imgbb_configured: Boolean(s.imgbb_api_key && s.imgbb_api_key.trim().length > 0),
+    imgbb_configured: Boolean(
+      (s.imgbb_api_key && s.imgbb_api_key.trim().length > 0) ||
+        (process.env.IMGBB_API_KEY && process.env.IMGBB_API_KEY.trim().length > 0),
+    ),
   };
 }
 
@@ -437,8 +440,53 @@ async function startServer() {
   });
 
   // =====================================================================
-  // IMGBB IMAGE UPLOAD PROXY
+  // IMGBB IMAGE UPLOAD PROXY (SHARED FOR ALL WEBSITE UPLOADS)
   // =====================================================================
+  const uploadBase64ToImgBB = async (
+    base64Image: string,
+  ): Promise<{ ok: true; url: string; display_url: string } | { ok: false; status: number; error: string }> => {
+    const apiKey = (await getSetting('imgbb_api_key')).trim() || (process.env.IMGBB_API_KEY || '').trim();
+    if (!apiKey) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Image uploads are not configured yet. Please set the ImgBB API key in Admin Panel → Settings.',
+      };
+    }
+
+    const cleaned = base64Image.trim();
+    if (!cleaned) {
+      return { ok: false, status: 400, error: 'No image file provided.' };
+    }
+
+    const form = new URLSearchParams();
+    form.append('key', apiKey);
+    form.append('image', cleaned);
+
+    const response = await fetch('https://api.imgbb.com/1/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    });
+
+    const payload = (await response.json().catch(() => ({}))) as any;
+    const rawUrl = String(payload?.data?.url || '').trim();
+    const rawDisplayUrl = String(payload?.data?.display_url || rawUrl).trim();
+    if (!response.ok || !payload?.success || !rawUrl || !isSafeImageUrl(rawUrl)) {
+      const msg =
+        payload?.error?.message ||
+        'ImgBB rejected the image upload. Verify your ImgBB API key in Admin Panel Settings.';
+      return { ok: false, status: 400, error: msg };
+    }
+
+    return {
+      ok: true,
+      url: rawUrl,
+      display_url: isSafeImageUrl(rawDisplayUrl) ? rawDisplayUrl : rawUrl,
+    };
+  };
+
   app.post('/api/upload', requireAuth, (req, res, next) => {
     upload.single('image')(req, res, (err: any) => {
       if (err) return res.status(400).json({ error: err.message || 'Invalid image upload.' });
@@ -446,14 +494,6 @@ async function startServer() {
     });
   }, async (req: AuthedRequest, res) => {
     try {
-      const apiKey = (await getSetting('imgbb_api_key')).trim();
-      if (!apiKey) {
-        return res.status(400).json({
-          error:
-            'Image uploads are not configured yet. Please set the ImgBB API key in Admin Panel → Settings.',
-        });
-      }
-
       let base64Image = '';
       if (req.file) {
         base64Image = req.file.buffer.toString('base64');
@@ -463,25 +503,12 @@ async function startServer() {
         return res.status(400).json({ error: 'No image file provided.' });
       }
 
-      const form = new URLSearchParams();
-      form.append('key', apiKey);
-      form.append('image', base64Image);
-
-      const response = await fetch('https://api.imgbb.com/1/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: form.toString(),
-      });
-
-      const payload = (await response.json()) as any;
-      if (!response.ok || !payload?.success || !payload?.data?.url) {
-        const msg =
-          payload?.error?.message ||
-          'ImgBB rejected the image upload. Verify your ImgBB API key in Admin Panel Settings.';
-        return res.status(400).json({ error: msg });
+      const result = await uploadBase64ToImgBB(base64Image);
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
       }
 
-      res.json({ url: String(payload.data.url), display_url: String(payload.data.display_url || payload.data.url) });
+      res.json({ url: result.url, display_url: result.display_url });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to upload image to ImgBB.' });
     }
@@ -2329,7 +2356,6 @@ async function startServer() {
   const isSafeChatMediaUrl = (url: string | null | undefined): boolean => {
     if (!url) return false;
     const trimmed = url.trim();
-    if (/^\/api\/chat\/media\/[a-zA-Z0-9._-]+$/.test(trimmed)) return true;
     return isSafeImageUrl(trimmed);
   };
 
@@ -2486,41 +2512,14 @@ async function startServer() {
           return res.status(400).json({ error: 'Please select a photo to upload.' });
         }
 
-        const apiKey = (await getSetting('imgbb_api_key')).trim();
-        if (apiKey) {
-          try {
-            const form = new URLSearchParams();
-            form.append('key', apiKey);
-            form.append('image', req.file.buffer.toString('base64'));
-            const response = await fetch('https://api.imgbb.com/1/upload', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-              body: form.toString(),
-            });
-            const payload = (await response.json()) as any;
-            if (response.ok && payload?.success && payload?.data?.url) {
-              return res.json({ url: String(payload.data.url) });
-            }
-          } catch {
-            // fallback gracefully to local chat storage
-          }
+        const result = await uploadBase64ToImgBB(req.file.buffer.toString('base64'));
+        if (!result.ok) {
+          return res.status(result.status).json({ error: result.error });
         }
 
-        fs.mkdirSync(CHAT_UPLOADS_DIR, { recursive: true });
-        const mime = String(req.file.mimetype || '').toLowerCase();
-        const ext = mime.includes('png')
-          ? '.png'
-          : mime.includes('webp')
-            ? '.webp'
-            : mime.includes('gif')
-              ? '.gif'
-              : '.jpg';
-        const filename = `chat-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
-        const dest = path.join(CHAT_UPLOADS_DIR, filename);
-        fs.writeFileSync(dest, req.file.buffer);
-        return res.json({ url: `/api/chat/media/${filename}` });
+        return res.json({ url: result.url, display_url: result.display_url });
       } catch (err: any) {
-        res.status(500).json({ error: err.message || 'Could not upload photo.' });
+        res.status(500).json({ error: err.message || 'Could not upload photo to ImgBB.' });
       }
     },
   );
