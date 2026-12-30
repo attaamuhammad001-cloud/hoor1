@@ -2354,18 +2354,55 @@ async function startServer() {
     }
   };
 
-  const toChatDto = (r: Record<string, any>): ChatMessageDto => ({
-    id: Number(r.id),
-    conversation_user_id: Number(r.conversation_user_id),
-    sender_id: Number(r.sender_id),
-    sender_role: r.sender_role === 'admin' ? 'admin' : 'user',
-    message: String(r.message || ''),
-    image_url: r.image_url ? String(r.image_url) : null,
-    reactions: parseReactionsJson(r.reactions_json),
-    is_read_by_admin: Boolean(Number(r.is_read_by_admin || 0)),
-    is_read_by_user: Boolean(Number(r.is_read_by_user || 0)),
-    created_at: String(r.created_at || ''),
-  });
+  const hydrateChatMessages = async (
+    db: ReturnType<typeof getDb>,
+    rows: Record<string, any>[],
+  ): Promise<ChatMessageDto[]> => {
+    const replyIds = Array.from(
+      new Set(
+        rows
+          .map((r) => (r.reply_to_id ? Number(r.reply_to_id) : 0))
+          .filter((n) => Number.isInteger(n) && n > 0),
+      ),
+    );
+    const replyMap = new Map<
+      number,
+      { id: number; sender_role: 'user' | 'admin'; message: string; image_url: string | null }
+    >();
+    if (replyIds.length > 0) {
+      const ph = replyIds.map(() => '?').join(',');
+      const parentRows = await db.query<Record<string, any>>(
+        `SELECT id, sender_role, message, image_url FROM chat_messages WHERE id IN (${ph})`,
+        replyIds,
+      );
+      for (const pr of parentRows) {
+        replyMap.set(Number(pr.id), {
+          id: Number(pr.id),
+          sender_role: pr.sender_role === 'admin' ? 'admin' : 'user',
+          message: String(pr.message || ''),
+          image_url: pr.image_url ? String(pr.image_url) : null,
+        });
+      }
+    }
+
+    return rows.map((r) => {
+      const replyId = r.reply_to_id ? Number(r.reply_to_id) : null;
+      return {
+        id: Number(r.id),
+        conversation_user_id: Number(r.conversation_user_id),
+        sender_id: Number(r.sender_id),
+        sender_role: r.sender_role === 'admin' ? 'admin' : 'user',
+        message: String(r.message || ''),
+        image_url: r.image_url ? String(r.image_url) : null,
+        reactions: parseReactionsJson(r.reactions_json),
+        reply_to_id: replyId,
+        reply_to: replyId ? replyMap.get(replyId) || null : null,
+        is_read_by_admin: Boolean(Number(r.is_read_by_admin || 0)),
+        is_read_by_user: Boolean(Number(r.is_read_by_user || 0)),
+        created_at: String(r.created_at || ''),
+      };
+    });
+  };
 
   app.get('/api/chat/media/:filename', (req, res) => {
     const filename = String(req.params.filename || '');
@@ -2455,13 +2492,22 @@ async function startServer() {
     try {
       const db = getDb();
       const userId = req.currentUser!.id;
+      const nowStr = toSqlDate();
       const u = await db.queryOne<{ is_chat_blocked: number }>('SELECT is_chat_blocked FROM users WHERE id = ?', [userId]);
       const cnt = await db.queryOne<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM chat_messages WHERE conversation_user_id = ? AND sender_role = 'admin' AND is_read_by_user = 0`,
         [userId],
       );
+      const unseenSt = await db.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM chat_statuses s
+         LEFT JOIN chat_status_views v ON v.status_id = s.id AND v.user_id = ?
+         WHERE s.expires_at > ? AND v.id IS NULL`,
+        [userId, nowStr],
+      );
       res.json({
         unread_count: Number(cnt?.cnt || 0),
+        unseen_statuses: Number(unseenSt?.cnt || 0),
         is_chat_blocked: Boolean(Number(u?.is_chat_blocked || 0)),
       });
     } catch (err: any) {
@@ -2474,20 +2520,41 @@ async function startServer() {
       const db = getDb();
       const userId = req.currentUser!.id;
       const u = await db.queryOne<{ is_chat_blocked: number }>('SELECT is_chat_blocked FROM users WHERE id = ?', [userId]);
-      await db.execute(
+      const upd = await db.execute(
         `UPDATE chat_messages SET is_read_by_user = 1 WHERE conversation_user_id = ? AND sender_role = 'admin' AND is_read_by_user = 0`,
         [userId],
       );
+      if (upd.affectedRows > 0) {
+        chatHub.broadcastChatRead({ conversation_user_id: userId, reader_role: 'user' });
+      }
       const rows = await db.query<Record<string, any>>(
         `SELECT * FROM chat_messages WHERE conversation_user_id = ? ORDER BY id DESC LIMIT 150`,
         [userId],
       );
+      const messages = await hydrateChatMessages(db, rows.reverse());
       res.json({
-        messages: rows.reverse().map(toChatDto),
+        messages,
         is_chat_blocked: Boolean(Number(u?.is_chat_blocked || 0)),
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to load live chat messages.' });
+    }
+  });
+
+  app.post('/api/chat/mark-read', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const upd = await db.execute(
+        `UPDATE chat_messages SET is_read_by_user = 1 WHERE conversation_user_id = ? AND sender_role = 'admin' AND is_read_by_user = 0`,
+        [userId],
+      );
+      if (upd.affectedRows > 0) {
+        chatHub.broadcastChatRead({ conversation_user_id: userId, reader_role: 'user' });
+      }
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to mark chat read.' });
     }
   });
 
@@ -2519,14 +2586,24 @@ async function startServer() {
         return res.status(400).json({ error: 'Message is too long (maximum 1500 characters).' });
       }
 
+      let replyToId: number | null = null;
+      const rawReplyId = Number(req.body?.reply_to_id || 0);
+      if (Number.isInteger(rawReplyId) && rawReplyId > 0) {
+        const parent = await db.queryOne<{ id: number }>(
+          'SELECT id FROM chat_messages WHERE id = ? AND conversation_user_id = ?',
+          [rawReplyId, userId],
+        );
+        if (parent) replyToId = parent.id;
+      }
+
       const nowStr = toSqlDate();
       const ins = await db.execute(
-        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, is_read_by_admin, is_read_by_user, created_at)
-         VALUES (?, ?, 'user', ?, ?, NULL, 0, 1, ?)`,
-        [userId, userId, text, rawImageUrl || null, nowStr],
+        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, reply_to_id, is_read_by_admin, is_read_by_user, created_at)
+         VALUES (?, ?, 'user', ?, ?, NULL, ?, 0, 1, ?)`,
+        [userId, userId, text, rawImageUrl || null, replyToId, nowStr],
       );
       const row = await db.queryOne<Record<string, any>>('SELECT * FROM chat_messages WHERE id = ?', [ins.insertId]);
-      const dto = toChatDto(row!);
+      const [dto] = await hydrateChatMessages(db, [row!]);
       chatHub.broadcastChatMessage(dto);
       chatHub.broadcastAdminThreadsDirty();
       res.status(201).json({ message: dto });
@@ -2593,6 +2670,199 @@ async function startServer() {
     }
   });
 
+  // WHATSAPP-STYLE ADMIN STATUSES (USER VIEW + ADMIN MANAGE)
+  app.get('/api/chat/statuses', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const nowStr = toSqlDate();
+      const rows = await db.query<Record<string, any>>(
+        `SELECT s.*, v.id AS view_row_id
+         FROM chat_statuses s
+         LEFT JOIN chat_status_views v ON v.status_id = s.id AND v.user_id = ?
+         WHERE s.expires_at > ?
+         ORDER BY s.id ASC`,
+        [userId, nowStr],
+      );
+      const statuses = rows.map((r) => ({
+        id: Number(r.id),
+        admin_id: Number(r.admin_id),
+        media_type: r.media_type === 'text' ? 'text' : 'image',
+        image_url: r.image_url ? String(r.image_url) : null,
+        caption: String(r.caption || ''),
+        bg_color: r.bg_color ? String(r.bg_color) : null,
+        created_at: String(r.created_at || ''),
+        expires_at: String(r.expires_at || ''),
+        viewed_by_me: Boolean(r.view_row_id),
+      }));
+      const unseen_count = statuses.filter((s) => !s.viewed_by_me).length;
+      res.json({ statuses, unseen_count });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load statuses.' });
+    }
+  });
+
+  app.post('/api/chat/statuses/:id/view', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const statusId = Number(req.params.id);
+      if (!Number.isInteger(statusId) || statusId <= 0) {
+        return res.status(400).json({ error: 'Invalid status ID.' });
+      }
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const existing = await db.queryOne<{ id: number }>(
+        'SELECT id FROM chat_status_views WHERE status_id = ? AND user_id = ?',
+        [statusId, userId],
+      );
+      if (!existing) {
+        try {
+          await db.execute(
+            'INSERT INTO chat_status_views (status_id, user_id, viewed_at) VALUES (?, ?, ?)',
+            [statusId, userId, toSqlDate()],
+          );
+        } catch {
+          // ignore concurrent duplicate view insert
+        }
+      }
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not record status view.' });
+    }
+  });
+
+  app.get('/api/admin/chat/statuses', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const db = getDb();
+      const nowStr = toSqlDate();
+      const rows = await db.query<Record<string, any>>(
+        `SELECT s.*, COUNT(v.id) AS views_count
+         FROM chat_statuses s
+         LEFT JOIN chat_status_views v ON v.status_id = s.id
+         WHERE s.expires_at > ?
+         GROUP BY s.id
+         ORDER BY s.id DESC
+         LIMIT 50`,
+        [nowStr],
+      );
+      res.json({
+        statuses: rows.map((r) => ({
+          id: Number(r.id),
+          admin_id: Number(r.admin_id),
+          media_type: r.media_type === 'text' ? 'text' : 'image',
+          image_url: r.image_url ? String(r.image_url) : null,
+          caption: String(r.caption || ''),
+          bg_color: r.bg_color ? String(r.bg_color) : null,
+          created_at: String(r.created_at || ''),
+          expires_at: String(r.expires_at || ''),
+          views_count: Number(r.views_count || 0),
+        })),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load admin statuses.' });
+    }
+  });
+
+  app.post('/api/admin/chat/statuses', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const mediaType = req.body?.media_type === 'text' ? 'text' : 'image';
+      const imageUrl = String(req.body?.image_url || '').trim();
+      const caption = String(req.body?.caption || '').trim();
+      const bgColor = String(req.body?.bg_color || '').trim().slice(0, 50) || '#075E54';
+      const durationHours = Math.min(168, Math.max(1, Number(req.body?.duration_hours || 24)));
+
+      if (mediaType === 'image') {
+        if (!imageUrl || !isSafeChatMediaUrl(imageUrl)) {
+          return res.status(400).json({ error: 'Please upload a valid photo for the status.' });
+        }
+      } else if (!caption) {
+        return res.status(400).json({ error: 'Please enter text for your status.' });
+      }
+      if (caption.length > 700) {
+        return res.status(400).json({ error: 'Status text is too long (maximum 700 characters).' });
+      }
+
+      const now = new Date();
+      const expires = new Date(now.getTime() + durationHours * 60 * 60 * 1000);
+      const ins = await db.execute(
+        `INSERT INTO chat_statuses (admin_id, media_type, image_url, caption, bg_color, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          req.realUser!.id,
+          mediaType,
+          mediaType === 'image' ? imageUrl : null,
+          caption,
+          bgColor,
+          toSqlDate(now),
+          toSqlDate(expires),
+        ],
+      );
+      const row = await db.queryOne<Record<string, any>>('SELECT * FROM chat_statuses WHERE id = ?', [ins.insertId]);
+      chatHub.broadcastStatusesUpdated();
+      res.status(201).json({
+        status: {
+          id: Number(row!.id),
+          admin_id: Number(row!.admin_id),
+          media_type: row!.media_type === 'text' ? 'text' : 'image',
+          image_url: row!.image_url ? String(row!.image_url) : null,
+          caption: String(row!.caption || ''),
+          bg_color: row!.bg_color ? String(row!.bg_color) : null,
+          created_at: String(row!.created_at || ''),
+          expires_at: String(row!.expires_at || ''),
+          views_count: 0,
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not post status.' });
+    }
+  });
+
+  app.get('/api/admin/chat/statuses/:id/views', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const statusId = Number(req.params.id);
+      if (!Number.isInteger(statusId) || statusId <= 0) {
+        return res.status(400).json({ error: 'Invalid status ID.' });
+      }
+      const db = getDb();
+      const viewers = await db.query<Record<string, any>>(
+        `SELECT u.id AS user_id, u.full_name, u.mobile, u.avatar_seed, v.viewed_at
+         FROM chat_status_views v
+         INNER JOIN users u ON u.id = v.user_id
+         WHERE v.status_id = ?
+         ORDER BY v.id DESC
+         LIMIT 200`,
+        [statusId],
+      );
+      res.json({
+        viewers: viewers.map((r) => ({
+          user_id: Number(r.user_id),
+          full_name: String(r.full_name || ''),
+          mobile: String(r.mobile || ''),
+          avatar_seed: String(r.avatar_seed || r.user_id),
+          viewed_at: String(r.viewed_at || ''),
+        })),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load status viewers.' });
+    }
+  });
+
+  app.delete('/api/admin/chat/statuses/:id', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const statusId = Number(req.params.id);
+      if (!Number.isInteger(statusId) || statusId <= 0) {
+        return res.status(400).json({ error: 'Invalid status ID.' });
+      }
+      const db = getDb();
+      await db.execute('DELETE FROM chat_status_views WHERE status_id = ?', [statusId]);
+      await db.execute('DELETE FROM chat_statuses WHERE id = ?', [statusId]);
+      chatHub.broadcastStatusesUpdated();
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to delete status.' });
+    }
+  });
+
   app.get('/api/admin/chat/threads', requireAuth, requireAdmin, async (req, res) => {
     try {
       const db = getDb();
@@ -2609,7 +2879,7 @@ async function startServer() {
         `SELECT id, full_name, mobile, refer_code, avatar_seed, role, is_banned, is_chat_blocked
          FROM users ${whereSql}
          ORDER BY id DESC
-         LIMIT 200`,
+         LIMIT 250`,
         params,
       );
 
@@ -2627,7 +2897,8 @@ async function startServer() {
       if (lastIds.length > 0) {
         const placeholders = lastIds.map(() => '?').join(',');
         const lastMsgs = await db.query<Record<string, any>>(
-          `SELECT id, conversation_user_id, sender_role, message, image_url, created_at FROM chat_messages WHERE id IN (${placeholders})`,
+          `SELECT id, conversation_user_id, sender_role, message, image_url, is_read_by_admin, is_read_by_user, created_at
+           FROM chat_messages WHERE id IN (${placeholders})`,
           lastIds,
         );
         for (const m of lastMsgs) {
@@ -2649,6 +2920,12 @@ async function startServer() {
         const previewText = last
           ? String(last.message || '').trim() || (last.image_url ? '📷 Photo' : '')
           : null;
+        const lastSenderRole = last ? (last.sender_role === 'admin' ? 'admin' : 'user') : null;
+        const lastIsRead = last
+          ? lastSenderRole === 'admin'
+            ? Boolean(Number(last.is_read_by_user || 0))
+            : Boolean(Number(last.is_read_by_admin || 0))
+          : false;
         return {
           user_id: uid,
           full_name: String(u.full_name || ''),
@@ -2660,19 +2937,20 @@ async function startServer() {
           is_chat_blocked: Boolean(Number(u.is_chat_blocked || 0)),
           online: chatHub.isUserOnline(uid),
           unread_count: st?.unread_count || 0,
+          last_message_id: last ? Number(last.id) : null,
           last_message: previewText,
-          last_sender_role: last ? (last.sender_role === 'admin' ? 'admin' : 'user') : null,
+          last_sender_role: lastSenderRole,
+          last_is_read: lastIsRead,
           last_message_at: last ? String(last.created_at || '') : null,
         };
       });
 
+      // Every new chat / newest message jumps straight to the top (#1), WhatsApp-style
       threads.sort((a, b) => {
+        const aId = a.last_message_id || 0;
+        const bId = b.last_message_id || 0;
+        if (bId !== aId) return bId - aId;
         if (b.unread_count !== a.unread_count) return b.unread_count - a.unread_count;
-        if (a.last_message_at && b.last_message_at) {
-          return b.last_message_at.localeCompare(a.last_message_at);
-        }
-        if (a.last_message_at) return -1;
-        if (b.last_message_at) return 1;
         return Number(b.online) - Number(a.online) || b.user_id - a.user_id;
       });
 
@@ -2682,7 +2960,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/admin/chat/threads/:userId', requireAuth, requireAdmin, async (req, res) => {
+  app.get('/api/admin/chat/threads/:userId', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
     try {
       const targetId = Number(req.params.userId);
       if (!Number.isInteger(targetId) || targetId <= 0) {
@@ -2692,23 +2970,49 @@ async function startServer() {
       const target = await db.queryOne<Record<string, any>>('SELECT * FROM users WHERE id = ?', [targetId]);
       if (!target) return res.status(404).json({ error: 'User not found.' });
 
-      await db.execute(
+      const upd = await db.execute(
         `UPDATE chat_messages SET is_read_by_admin = 1 WHERE conversation_user_id = ? AND sender_role = 'user' AND is_read_by_admin = 0`,
         [targetId],
       );
+      if (upd.affectedRows > 0) {
+        chatHub.broadcastChatRead({ conversation_user_id: targetId, reader_role: 'admin' });
+      }
       const rows = await db.query<Record<string, any>>(
         `SELECT * FROM chat_messages WHERE conversation_user_id = ? ORDER BY id DESC LIMIT 200`,
         [targetId],
       );
+      const messages = await hydrateChatMessages(db, rows.reverse());
       chatHub.broadcastAdminThreadsDirty();
 
       res.json({
+        admin_id: req.realUser!.id,
         user: sanitizeUser(target),
         online: chatHub.isUserOnline(targetId),
-        messages: rows.reverse().map(toChatDto),
+        messages,
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to load chat conversation.' });
+    }
+  });
+
+  app.post('/api/admin/chat/threads/:userId/mark-read', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const targetId = Number(req.params.userId);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        return res.status(400).json({ error: 'Invalid user ID.' });
+      }
+      const db = getDb();
+      const upd = await db.execute(
+        `UPDATE chat_messages SET is_read_by_admin = 1 WHERE conversation_user_id = ? AND sender_role = 'user' AND is_read_by_admin = 0`,
+        [targetId],
+      );
+      if (upd.affectedRows > 0) {
+        chatHub.broadcastChatRead({ conversation_user_id: targetId, reader_role: 'admin' });
+        chatHub.broadcastAdminThreadsDirty();
+      }
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to mark thread read.' });
     }
   });
 
@@ -2734,18 +3038,31 @@ async function startServer() {
         return res.status(400).json({ error: 'Message is too long (maximum 1500 characters).' });
       }
 
+      let replyToId: number | null = null;
+      const rawReplyId = Number(req.body?.reply_to_id || 0);
+      if (Number.isInteger(rawReplyId) && rawReplyId > 0) {
+        const parent = await db.queryOne<{ id: number }>(
+          'SELECT id FROM chat_messages WHERE id = ? AND conversation_user_id = ?',
+          [rawReplyId, targetId],
+        );
+        if (parent) replyToId = parent.id;
+      }
+
       const nowStr = toSqlDate();
-      await db.execute(
+      const upd = await db.execute(
         `UPDATE chat_messages SET is_read_by_admin = 1 WHERE conversation_user_id = ? AND sender_role = 'user' AND is_read_by_admin = 0`,
         [targetId],
       );
+      if (upd.affectedRows > 0) {
+        chatHub.broadcastChatRead({ conversation_user_id: targetId, reader_role: 'admin' });
+      }
       const ins = await db.execute(
-        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, is_read_by_admin, is_read_by_user, created_at)
-         VALUES (?, ?, 'admin', ?, ?, NULL, 1, 0, ?)`,
-        [targetId, req.realUser!.id, text, rawImageUrl || null, nowStr],
+        `INSERT INTO chat_messages (conversation_user_id, sender_id, sender_role, message, image_url, reactions_json, reply_to_id, is_read_by_admin, is_read_by_user, created_at)
+         VALUES (?, ?, 'admin', ?, ?, NULL, ?, 1, 0, ?)`,
+        [targetId, req.realUser!.id, text, rawImageUrl || null, replyToId, nowStr],
       );
       const row = await db.queryOne<Record<string, any>>('SELECT * FROM chat_messages WHERE id = ?', [ins.insertId]);
-      const dto = toChatDto(row!);
+      const [dto] = await hydrateChatMessages(db, [row!]);
       chatHub.broadcastChatMessage(dto);
       chatHub.broadcastAdminThreadsDirty();
       res.status(201).json({ message: dto });

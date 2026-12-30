@@ -3,6 +3,13 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { getDb, toSqlDate } from './db';
 import { hashToken, SESSION_COOKIE_NAME } from './security';
 
+export interface ChatReplyPreviewDto {
+  id: number;
+  sender_role: 'user' | 'admin';
+  message: string;
+  image_url: string | null;
+}
+
 export interface ChatMessageDto {
   id: number;
   conversation_user_id: number;
@@ -11,6 +18,8 @@ export interface ChatMessageDto {
   message: string;
   image_url: string | null;
   reactions: Record<string, number[]>;
+  reply_to_id: number | null;
+  reply_to?: ChatReplyPreviewDto | null;
   is_read_by_admin: boolean;
   is_read_by_user: boolean;
   created_at: string;
@@ -300,6 +309,29 @@ export function createChatHub(httpServer: HttpServer) {
       }
       for (const adminWs of adminSockets) {
         sendJson(adminWs, { type: 'chat:reaction', ...payload });
+      }
+    },
+
+    broadcastChatRead(payload: { conversation_user_id: number; reader_role: 'user' | 'admin' }) {
+      const targets = userSockets.get(payload.conversation_user_id);
+      if (targets) {
+        for (const ws of targets) {
+          sendJson(ws, { type: 'chat:read', ...payload });
+        }
+      }
+      for (const adminWs of adminSockets) {
+        sendJson(adminWs, { type: 'chat:read', ...payload });
+      }
+    },
+
+    broadcastStatusesUpdated() {
+      for (const set of userSockets.values()) {
+        for (const ws of set) {
+          sendJson(ws, { type: 'chat:statuses_updated' });
+        }
+      }
+      for (const adminWs of adminSockets) {
+        sendJson(adminWs, { type: 'chat:statuses_updated' });
       }
     },
 

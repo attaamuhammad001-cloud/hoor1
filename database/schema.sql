@@ -193,9 +193,31 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   message TEXT NOT NULL,
   image_url VARCHAR(500) NULL,
   reactions_json TEXT NULL,
+  reply_to_id INT NULL,
   is_read_by_admin TINYINT(1) NOT NULL DEFAULT 0,
   is_read_by_user TINYINT(1) NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL,
   INDEX idx_chat_conv (conversation_user_id, id),
   INDEX idx_chat_unread_admin (is_read_by_admin, sender_role)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS chat_statuses (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  admin_id INT NOT NULL,
+  media_type VARCHAR(20) NOT NULL DEFAULT 'image',
+  image_url VARCHAR(500) NULL,
+  caption TEXT NULL,
+  bg_color VARCHAR(60) NULL,
+  created_at DATETIME NOT NULL,
+  expires_at DATETIME NOT NULL,
+  INDEX idx_status_exp (expires_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS chat_status_views (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  status_id INT NOT NULL,
+  user_id INT NOT NULL,
+  viewed_at DATETIME NOT NULL,
+  UNIQUE KEY uq_status_view (status_id, user_id),
+  INDEX idx_status_view_sid (status_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

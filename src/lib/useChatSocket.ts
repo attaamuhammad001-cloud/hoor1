@@ -6,6 +6,8 @@ export type ChatWsEvent =
   | { type: 'chat:connected'; userId: number; isAdmin: boolean; is_chat_blocked?: boolean }
   | { type: 'chat:message'; message: ChatMessage }
   | { type: 'chat:reaction'; messageId: number; conversation_user_id: number; reactions: Record<string, number[]> }
+  | { type: 'chat:read'; conversation_user_id: number; reader_role: 'user' | 'admin' }
+  | { type: 'chat:statuses_updated' }
   | { type: 'chat:status'; userId: number; is_chat_blocked?: boolean; is_banned?: boolean }
   | { type: 'chat:presence'; userId: number; online: boolean }
   | { type: 'chat:typing'; userId?: number; sender_role: 'user' | 'admin'; typing: boolean }

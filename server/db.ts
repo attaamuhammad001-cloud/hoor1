@@ -216,11 +216,31 @@ const MYSQL_MIGRATIONS = [
     message TEXT NOT NULL,
     image_url VARCHAR(500) NULL,
     reactions_json TEXT NULL,
+    reply_to_id INT NULL,
     is_read_by_admin TINYINT(1) NOT NULL DEFAULT 0,
     is_read_by_user TINYINT(1) NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL,
     INDEX idx_chat_conv (conversation_user_id, id),
     INDEX idx_chat_unread_admin (is_read_by_admin, sender_role)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS chat_statuses (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    admin_id INT NOT NULL,
+    media_type VARCHAR(20) NOT NULL DEFAULT 'image',
+    image_url VARCHAR(500) NULL,
+    caption TEXT NULL,
+    bg_color VARCHAR(60) NULL,
+    created_at DATETIME NOT NULL,
+    expires_at DATETIME NOT NULL,
+    INDEX idx_status_exp (expires_at, id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS chat_status_views (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    status_id INT NOT NULL,
+    user_id INT NOT NULL,
+    viewed_at DATETIME NOT NULL,
+    UNIQUE KEY uq_status_view (status_id, user_id),
+    INDEX idx_status_view_sid (status_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ];
 
@@ -391,12 +411,32 @@ const SQLITE_MIGRATIONS = [
     message TEXT NOT NULL,
     image_url TEXT NULL,
     reactions_json TEXT NULL,
+    reply_to_id INTEGER NULL,
     is_read_by_admin INTEGER NOT NULL DEFAULT 0,
     is_read_by_user INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_chat_conv ON chat_messages(conversation_user_id, id)`,
   `CREATE INDEX IF NOT EXISTS idx_chat_unread_admin ON chat_messages(is_read_by_admin, sender_role)`,
+  `CREATE TABLE IF NOT EXISTS chat_statuses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER NOT NULL,
+    media_type TEXT NOT NULL DEFAULT 'image',
+    image_url TEXT NULL,
+    caption TEXT NULL,
+    bg_color TEXT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_status_exp ON chat_statuses(expires_at, id)`,
+  `CREATE TABLE IF NOT EXISTS chat_status_views (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    viewed_at TEXT NOT NULL,
+    UNIQUE(status_id, user_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_status_view_sid ON chat_status_views(status_id)`,
 ];
 
 async function ensureColumn(
@@ -541,6 +581,62 @@ const VERSIONED_MIGRATIONS: VersionedMigration[] = [
     async up(db) {
       await ensureColumn(db, 'chat_messages', 'image_url', 'VARCHAR(500) NULL', 'TEXT NULL');
       await ensureColumn(db, 'chat_messages', 'reactions_json', 'TEXT NULL', 'TEXT NULL');
+    },
+  },
+  {
+    version: 6,
+    name: 'add_chat_statuses_and_replies',
+    async up(db) {
+      await ensureColumn(db, 'chat_messages', 'reply_to_id', 'INT NULL', 'INTEGER NULL');
+      if (db.driver === 'mysql') {
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS chat_statuses (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            admin_id INT NOT NULL,
+            media_type VARCHAR(20) NOT NULL DEFAULT 'image',
+            image_url VARCHAR(500) NULL,
+            caption TEXT NULL,
+            bg_color VARCHAR(60) NULL,
+            created_at DATETIME NOT NULL,
+            expires_at DATETIME NOT NULL,
+            INDEX idx_status_exp (expires_at, id)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+        );
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS chat_status_views (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            status_id INT NOT NULL,
+            user_id INT NOT NULL,
+            viewed_at DATETIME NOT NULL,
+            UNIQUE KEY uq_status_view (status_id, user_id),
+            INDEX idx_status_view_sid (status_id)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+        );
+      } else {
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS chat_statuses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER NOT NULL,
+            media_type TEXT NOT NULL DEFAULT 'image',
+            image_url TEXT NULL,
+            caption TEXT NULL,
+            bg_color TEXT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+          )`,
+        );
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_status_exp ON chat_statuses(expires_at, id)');
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS chat_status_views (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            status_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            viewed_at TEXT NOT NULL,
+            UNIQUE(status_id, user_id)
+          )`,
+        );
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_status_view_sid ON chat_status_views(status_id)');
+      }
     },
   },
 ];

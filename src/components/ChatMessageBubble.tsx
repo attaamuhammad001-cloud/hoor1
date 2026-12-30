@@ -1,12 +1,34 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Check, Copy, Download, MoreHorizontal, Share2, X, ZoomIn } from 'lucide-react';
-import { formatDateTime } from '../lib/api';
+import {
+  Check,
+  CheckCheck,
+  Copy,
+  Download,
+  Image as ImageIcon,
+  MoreHorizontal,
+  Reply,
+  Share2,
+  X,
+  ZoomIn,
+} from 'lucide-react';
 import { playChatMenuSound, playChatReactSound } from '../lib/chatSounds';
 import type { ChatMessage } from '../types';
 
 export const CHAT_REACTION_EMOJIS = ['❤️', '👍', '😂', '😮', '🙏', '🔥'] as const;
+
+export function formatWhatsAppTime(value: string | null | undefined): string {
+  if (!value) return '';
+  const normalized = String(value).replace(' ', 'T');
+  const d = new Date(normalized.endsWith('Z') ? normalized : `${normalized}Z`);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return d.toLocaleTimeString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
 
 export function TypingDotsBubble({
   label,
@@ -15,11 +37,7 @@ export function TypingDotsBubble({
   label: string;
   tone?: 'royal' | 'emerald';
 }) {
-  const borderClass =
-    tone === 'emerald'
-      ? 'border-emerald-200 text-emerald-700'
-      : 'border-[#0B409C]/15 text-[#0B409C]';
-  const dotClass = tone === 'emerald' ? 'bg-emerald-500' : 'bg-[#0B409C]';
+  const dotClass = tone === 'emerald' ? 'bg-[#00A884]' : 'bg-[#075E54]';
 
   return (
     <motion.div
@@ -29,9 +47,7 @@ export function TypingDotsBubble({
       transition={{ type: 'spring', stiffness: 420, damping: 26 }}
       className="flex items-start"
     >
-      <div
-        className={`inline-flex items-center gap-2 rounded-2xl rounded-bl-sm border bg-white px-3.5 py-2 text-xs font-extrabold shadow-sm ${borderClass}`}
-      >
+      <div className="inline-flex items-center gap-2 rounded-2xl rounded-tl-xs border border-black/8 bg-white px-3.5 py-2 text-xs font-extrabold text-[#075E54] shadow-xs">
         <span>{label}</span>
         <span className="inline-flex items-center gap-1" aria-hidden="true">
           {[0, 1, 2].map((idx) => (
@@ -60,6 +76,7 @@ export function ChatMessageBubble({
   currentActorId,
   variant = 'user',
   onReact,
+  onReply,
   notify,
 }: {
   message: ChatMessage;
@@ -68,6 +85,7 @@ export function ChatMessageBubble({
   currentActorId: number;
   variant?: 'user' | 'admin';
   onReact: (messageId: number, emoji: string) => Promise<void> | void;
+  onReply?: (message: ChatMessage) => void;
   notify: (msg: string, type?: 'success' | 'error') => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -80,6 +98,7 @@ export function ChatMessageBubble({
   const holdTimerRef = useRef<number | null>(null);
   const startPtRef = useRef<{ x: number; y: number } | null>(null);
   const didLongPressRef = useRef(false);
+  const openedAtRef = useRef(0);
 
   useEffect(() => {
     return () => {
@@ -98,8 +117,8 @@ export function ChatMessageBubble({
   const openActionMenu = () => {
     if (typeof window === 'undefined') return;
     const rect = bubbleRef.current?.getBoundingClientRect();
-    const menuWidth = 286;
-    const menuHeight = 132;
+    const menuWidth = 296;
+    const menuHeight = 140;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
 
@@ -116,6 +135,7 @@ export function ChatMessageBubble({
     }
     top = Math.max(14, Math.min(top, vh - menuHeight - 14));
 
+    openedAtRef.current = Date.now();
     setMenuPos({ top, left });
     setMenuOpen(true);
     playChatMenuSound();
@@ -123,7 +143,7 @@ export function ChatMessageBubble({
       try {
         navigator.vibrate(18);
       } catch {
-        // ignore vibration unsupported
+        // ignore
       }
     }
   };
@@ -225,19 +245,22 @@ export function ChatMessageBubble({
     ([, ids]) => Array.isArray(ids) && ids.length > 0,
   );
 
+  // WhatsApp authentic message bubble colors
   const bubbleColors = isMine
-    ? variant === 'admin'
-      ? 'rounded-br-sm bg-gradient-to-br from-[#0B409C] to-[#062458] text-white'
-      : 'rounded-br-sm bg-gradient-to-br from-[#00A859] to-[#027A44] text-white'
-    : variant === 'admin'
-      ? 'rounded-bl-sm border border-emerald-200 bg-white text-[#0A1F44]'
-      : 'rounded-bl-sm border border-[#0B409C]/15 bg-white text-[#0A1F44]';
+    ? 'rounded-tr-xs border border-[#BEE5B4] bg-[#D9FDD3] text-[#111B21]'
+    : 'rounded-tl-xs border border-black/8 bg-white text-[#111B21]';
+
+  // Read receipt status for outgoing messages
+  const isRead =
+    variant === 'admin'
+      ? message.sender_role === 'admin' && message.is_read_by_user
+      : message.sender_role === 'user' && message.is_read_by_admin;
 
   return (
     <>
       <motion.div
         layout="position"
-        initial={{ opacity: 0, y: 12, scale: 0.94 }}
+        initial={{ opacity: 0, y: 10, scale: 0.95 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ type: 'spring', stiffness: 420, damping: 28, mass: 0.7 }}
         className={`group relative flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
@@ -251,21 +274,39 @@ export function ChatMessageBubble({
             onPointerCancel={clearHold}
             onContextMenu={(e) => {
               e.preventDefault();
+              e.stopPropagation();
               openActionMenu();
             }}
+            style={{ WebkitTouchCallout: 'none' }}
             whileTap={{ scale: 0.975 }}
-            className={`relative select-none touch-pan-y rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed shadow-sm transition-shadow ${bubbleColors} ${
-              menuOpen ? 'ring-2 ring-amber-400 shadow-lg' : ''
+            className={`relative select-none touch-pan-y rounded-2xl px-3 py-2 text-[13.5px] leading-relaxed shadow-[0_1px_2px_rgba(11,20,26,0.13)] transition-shadow ${bubbleColors} ${
+              menuOpen ? 'ring-2 ring-[#00A884] shadow-lg' : ''
             }`}
           >
-            {senderLabel && (
-              <p
-                className={`mb-1 text-[10px] font-extrabold uppercase tracking-wide ${
-                  isMine ? 'text-white/80' : 'text-[#0B409C]'
-                }`}
-              >
-                {senderLabel}
-              </p>
+            {senderLabel && !isMine && (
+              <p className="mb-0.5 text-[11px] font-extrabold text-[#008069]">{senderLabel}</p>
+            )}
+
+            {/* Quoted Reply Snippet */}
+            {message.reply_to && (
+              <div className="mb-1.5 flex items-center gap-2 overflow-hidden rounded-lg border-l-[3.5px] border-[#00A884] bg-black/[0.045] px-2.5 py-1.5 text-left">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[10.5px] font-extrabold text-[#008069]">
+                    {message.reply_to.sender_role === 'admin' ? 'Admin Support' : 'User'}
+                  </p>
+                  <p className="truncate text-[11px] font-medium text-[#54656F]">
+                    {message.reply_to.message || (message.reply_to.image_url ? '📷 Photo' : 'Message')}
+                  </p>
+                </div>
+                {message.reply_to.image_url && (
+                  <img
+                    src={message.reply_to.image_url}
+                    alt="Quoted"
+                    referrerPolicy="no-referrer"
+                    className="h-8 w-8 shrink-0 rounded object-cover"
+                  />
+                )}
+              </div>
             )}
 
             {message.image_url && (
@@ -279,7 +320,7 @@ export function ChatMessageBubble({
                   if (didLongPressRef.current) return;
                   setLightboxOpen(true);
                 }}
-                className="group/img relative mb-1.5 block w-full overflow-hidden rounded-xl border border-black/10 bg-black/5 text-left"
+                className="group/img relative mb-1.5 block w-full overflow-hidden rounded-xl border border-black/8 bg-black/5 text-left"
               >
                 <img
                   src={message.image_url}
@@ -287,7 +328,7 @@ export function ChatMessageBubble({
                   referrerPolicy="no-referrer"
                   loading="lazy"
                   draggable={false}
-                  className="max-h-56 w-full min-w-[150px] object-cover transition duration-300 group-hover/img:scale-[1.03]"
+                  className="max-h-60 w-full min-w-[160px] object-cover transition duration-300 group-hover/img:scale-[1.03]"
                 />
                 <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-lg bg-black/60 px-2 py-0.5 text-[10px] font-bold text-white">
                   <ZoomIn className="h-3 w-3" />
@@ -297,10 +338,23 @@ export function ChatMessageBubble({
             )}
 
             {message.message && (
-              <p className="whitespace-pre-wrap break-words font-medium">{message.message}</p>
+              <p className="whitespace-pre-wrap break-words font-medium text-[#111B21]">
+                {message.message}
+              </p>
             )}
 
-            {/* Floating Emoji Burst on reaction */}
+            {/* Time + Read Receipt Checkmarks Row */}
+            <div className="mt-1 flex items-center justify-end gap-1 text-[10px] font-semibold text-[#667781]">
+              <span className="tabular-nums">{formatWhatsAppTime(message.created_at)}</span>
+              {isMine && (
+                <CheckCheck
+                  className={`h-3.5 w-3.5 ${isRead ? 'text-[#53BDEB]' : 'text-[#667781]'}`}
+                  aria-label={isRead ? 'Read' : 'Delivered'}
+                />
+              )}
+            </div>
+
+            {/* Floating Emoji Burst on react */}
             <AnimatePresence>
               {burstEmoji && (
                 <motion.span
@@ -316,7 +370,7 @@ export function ChatMessageBubble({
             </AnimatePresence>
           </motion.div>
 
-          {/* Subtle quick trigger button for desktop / accessibility */}
+          {/* Subtle Quick Trigger Button */}
           <button
             type="button"
             data-no-morph="true"
@@ -325,20 +379,22 @@ export function ChatMessageBubble({
               openActionMenu();
             }}
             aria-label="Message reactions and actions"
-            className="mb-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[#0B409C]/12 bg-white text-[#546E94] opacity-75 shadow-sm transition hover:scale-105 hover:text-[#0B409C] sm:opacity-0 sm:group-hover:opacity-100"
+            className="mb-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-black/10 bg-white/90 text-[#54656F] opacity-75 shadow-xs transition hover:scale-105 hover:text-[#008069] sm:opacity-0 sm:group-hover:opacity-100"
           >
             <MoreHorizontal className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {/* Reaction Pills */}
+        {/* WhatsApp Reaction Pills */}
         <AnimatePresence>
           {reactionEntries.length > 0 && (
             <motion.div
-              initial={{ opacity: 0, scale: 0.85 }}
+              initial={{ opacity: 0, scale: 0.8 }}
               animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.85 }}
-              className={`mt-1 flex flex-wrap gap-1 ${isMine ? 'justify-end' : 'justify-start'}`}
+              exit={{ opacity: 0, scale: 0.8 }}
+              className={`relative z-10 -mt-1.5 flex flex-wrap gap-1 px-1 ${
+                isMine ? 'justify-end' : 'justify-start'
+              }`}
             >
               {reactionEntries.map(([emoji, userIds]) => {
                 const reactedByMe = userIds.includes(currentActorId);
@@ -355,24 +411,22 @@ export function ChatMessageBubble({
                     whileTap={{ scale: 0.88 }}
                     transition={{ type: 'spring', stiffness: 480, damping: 22 }}
                     onClick={() => void triggerReaction(emoji)}
-                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-extrabold shadow-xs transition ${
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11.5px] font-extrabold shadow-xs transition ${
                       reactedByMe
-                        ? 'border-emerald-400 bg-emerald-50 text-emerald-800'
-                        : 'border-[#0B409C]/15 bg-white text-[#0A1F44]'
+                        ? 'border-[#00A884] bg-[#E7FCEB] text-[#008069]'
+                        : 'border-black/10 bg-white text-[#111B21]'
                     }`}
                   >
                     <span>{emoji}</span>
-                    <span className="tabular-nums text-[10px]">{userIds.length}</span>
+                    {userIds.length > 1 && (
+                      <span className="tabular-nums text-[10px]">{userIds.length}</span>
+                    )}
                   </motion.button>
                 );
               })}
             </motion.div>
           )}
         </AnimatePresence>
-
-        <span className="mt-0.5 px-1 text-[10px] font-semibold text-[#6E86A8]">
-          {formatDateTime(message.created_at)}
-        </span>
       </motion.div>
 
       {/* Portaled Hold / Long-Press Action & Reaction Menu */}
@@ -382,29 +436,31 @@ export function ChatMessageBubble({
             {menuOpen && (
               <div
                 className="fixed inset-0 z-[260]"
-                onClick={() => setMenuOpen(false)}
+                onClick={() => {
+                  if (Date.now() - openedAtRef.current < 260) return;
+                  setMenuOpen(false);
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  setMenuOpen(false);
                 }}
               >
                 <motion.div
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
-                  className="fixed inset-0 bg-[#0A1F44]/35"
+                  className="fixed inset-0 bg-black/30"
                 />
                 <motion.div
                   initial={{ opacity: 0, scale: 0.82, y: 10 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.85, y: 8 }}
                   transition={{ type: 'spring', stiffness: 460, damping: 28 }}
-                  style={{ top: `${menuPos.top}px`, left: `${menuPos.left}px`, width: '286px' }}
+                  style={{ top: `${menuPos.top}px`, left: `${menuPos.left}px`, width: '296px' }}
                   onClick={(e) => e.stopPropagation()}
-                  className="fixed z-10 overflow-hidden rounded-2xl border-2 border-white bg-white p-2.5 shadow-[0_24px_55px_-12px_rgba(10,31,68,0.5)]"
+                  className="fixed z-10 overflow-hidden rounded-2xl border border-black/10 bg-white p-2.5 shadow-[0_24px_55px_-12px_rgba(11,20,26,0.45)]"
                 >
                   {/* Reaction Emoji Row */}
-                  <div className="flex items-center justify-between gap-1 rounded-xl bg-[#F2F7FF] p-1.5">
+                  <div className="flex items-center justify-between gap-1 rounded-xl bg-[#F0F2F5] p-1.5">
                     {CHAT_REACTION_EMOJIS.map((emoji, idx) => {
                       const active = (message.reactions?.[emoji] || []).includes(currentActorId);
                       return (
@@ -424,9 +480,7 @@ export function ChatMessageBubble({
                           whileTap={{ scale: 0.84 }}
                           onClick={() => void triggerReaction(emoji)}
                           className={`flex h-9 w-9 items-center justify-center rounded-xl text-xl transition ${
-                            active
-                              ? 'bg-emerald-100 ring-2 ring-emerald-500'
-                              : 'hover:bg-white'
+                            active ? 'bg-[#D9FDD3] ring-2 ring-[#00A884]' : 'hover:bg-white'
                           }`}
                           aria-label={`React ${emoji}`}
                         >
@@ -436,17 +490,33 @@ export function ChatMessageBubble({
                     })}
                   </div>
 
-                  {/* Copy & Share Actions */}
-                  <div className="mt-2 grid grid-cols-2 gap-1.5">
+                  {/* Reply / Copy / Share Actions */}
+                  <div className={`mt-2 grid gap-1.5 ${onReply ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                    {onReply && (
+                      <motion.button
+                        type="button"
+                        data-no-morph="true"
+                        whileTap={{ scale: 0.96 }}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onReply(message);
+                        }}
+                        className="flex items-center justify-center gap-1 rounded-xl border border-black/10 bg-[#F7F8FA] px-2.5 py-2 text-xs font-extrabold text-[#111B21] transition hover:bg-[#EBEDF0]"
+                      >
+                        <Reply className="h-3.5 w-3.5 text-[#008069]" />
+                        <span>Reply</span>
+                      </motion.button>
+                    )}
+
                     <motion.button
                       type="button"
                       data-no-morph="true"
                       whileTap={{ scale: 0.96 }}
                       onClick={() => void handleCopy()}
-                      className="flex items-center justify-center gap-1.5 rounded-xl border border-[#0B409C]/12 bg-[#F8FBFF] px-3 py-2 text-xs font-extrabold text-[#0A1F44] transition hover:bg-[#EAF2FF]"
+                      className="flex items-center justify-center gap-1 rounded-xl border border-black/10 bg-[#F7F8FA] px-2.5 py-2 text-xs font-extrabold text-[#111B21] transition hover:bg-[#EBEDF0]"
                     >
                       {copiedJustNow ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                        <Check className="h-3.5 w-3.5 text-[#00A884]" />
                       ) : (
                         <Copy className="h-3.5 w-3.5 text-[#0B409C]" />
                       )}
@@ -458,7 +528,7 @@ export function ChatMessageBubble({
                       data-no-morph="true"
                       whileTap={{ scale: 0.96 }}
                       onClick={() => void handleShare()}
-                      className="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-50 px-3 py-2 text-xs font-extrabold text-emerald-800 transition hover:bg-emerald-100"
+                      className="flex items-center justify-center gap-1 rounded-xl border border-[#00A884]/30 bg-[#E7FCEB] px-2.5 py-2 text-xs font-extrabold text-[#008069] transition hover:bg-[#D9FDD3]"
                     >
                       <Share2 className="h-3.5 w-3.5" />
                       <span>Share</span>
@@ -485,7 +555,7 @@ export function ChatMessageBubble({
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
-                  className="fixed inset-0 bg-[#051126]/86"
+                  className="fixed inset-0 bg-[#0B141A]/90"
                 />
                 <motion.div
                   initial={{ opacity: 0, scale: 0.88 }}
@@ -493,16 +563,19 @@ export function ChatMessageBubble({
                   exit={{ opacity: 0, scale: 0.9 }}
                   transition={{ type: 'spring', stiffness: 360, damping: 28 }}
                   onClick={(e) => e.stopPropagation()}
-                  className="relative z-10 flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-3xl border-2 border-white/25 bg-[#0A1F44] shadow-2xl"
+                  className="relative z-10 flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-3xl border border-white/15 bg-[#111B21] shadow-2xl"
                 >
                   <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5 text-white">
-                    <span className="text-xs font-extrabold text-sky-100">Chat Photo</span>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-white/90">
+                      <ImageIcon className="h-3.5 w-3.5 text-[#25D366]" />
+                      Chat Photo
+                    </span>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         data-no-morph="true"
                         onClick={() => void handleShare()}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg bg-white/15 px-2.5 text-[11px] font-bold text-white hover:bg-white/25"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg bg-white/12 px-2.5 text-[11px] font-bold text-white hover:bg-white/22"
                       >
                         <Share2 className="h-3.5 w-3.5" />
                         <span>Share</span>
@@ -510,7 +583,7 @@ export function ChatMessageBubble({
                       <a
                         href={message.image_url}
                         download
-                        className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-bold text-white hover:bg-emerald-500"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#00A884] px-2.5 text-[11px] font-bold text-white hover:bg-[#008069]"
                       >
                         <Download className="h-3.5 w-3.5" />
                         <span>Save</span>
@@ -520,13 +593,13 @@ export function ChatMessageBubble({
                         data-no-morph="true"
                         onClick={() => setLightboxOpen(false)}
                         aria-label="Close photo preview"
-                        className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/15 text-white hover:bg-white/25"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/12 text-white hover:bg-white/22"
                       >
                         <X className="h-4 w-4" />
                       </button>
                     </div>
                   </div>
-                  <div className="flex flex-1 items-center justify-center overflow-auto bg-black/40 p-2">
+                  <div className="flex flex-1 items-center justify-center overflow-auto bg-black/50 p-2">
                     <img
                       src={message.image_url}
                       alt="Full size chat attachment"

@@ -19,7 +19,7 @@ import { useGlobalButtonMorph } from './components/MorphButton';
 import { PakAnimatedBackground } from './components/PakAnimatedBackground';
 import { WelcomePopupModal } from './components/WelcomePopupModal';
 import { WhatsAppRewardModal } from './components/WhatsAppRewardModal';
-import { LiveChatWidget } from './components/LiveChatWidget';
+import { LiveChatLauncher } from './components/LiveChatWidget';
 import { AuthPage } from './pages/AuthPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { PlansPage } from './pages/PlansPage';
@@ -27,12 +27,12 @@ import { DepositPage } from './pages/DepositPage';
 import { WithdrawPage } from './pages/WithdrawPage';
 import { TeamPage } from './pages/TeamPage';
 import { MorePage } from './pages/MorePage';
+import { LiveChatPage } from './pages/LiveChatPage';
 import {
   BindAccountPage,
   DepositHistoryPage,
   MyPlansPage,
   PromoCodePage,
-  SupportPage,
   TransactionHistoryPage,
   WithdrawalHistoryPage,
 } from './pages/HistoryPages';
@@ -71,7 +71,6 @@ export default function App() {
   const [rewardModalOpen, setRewardModalOpen] = useState(false);
   const [rewardStatus, setRewardStatus] = useState<'none' | 'pending' | 'approved' | 'rejected'>('none');
   const [welcomeShown, setWelcomeShown] = useState(false);
-  const [chatOpen, setChatOpen] = useState(false);
 
   useGlobalButtonMorph();
 
@@ -192,7 +191,6 @@ export default function App() {
     }
     setAuthToken(null);
     setUser(null);
-    setChatOpen(false);
     setIsImpersonating(false);
     setAdminUser(null);
     setRoute('dashboard');
@@ -303,12 +301,10 @@ export default function App() {
         onStatusChange={setRewardStatus}
       />
 
-      {route !== 'admin' && (
-        <LiveChatWidget
+      {route !== 'admin' && route !== 'support' && (
+        <LiveChatLauncher
           user={user}
-          settings={settings}
-          open={chatOpen}
-          onOpenChange={setChatOpen}
+          onOpenFullChat={() => handleNavigate('support')}
           onUserUpdate={setUser}
           notify={notify}
         />
@@ -406,10 +402,12 @@ export default function App() {
               />
             )}
             {route === 'support' && (
-              <SupportPage
+              <LiveChatPage
+                user={user}
                 settings={settings}
                 onNavigate={handleNavigate}
-                onOpenLiveChat={() => setChatOpen(true)}
+                onUserUpdate={setUser}
+                notify={notify}
               />
             )}
             {route === 'admin' && isAdmin && !isImpersonating && (
@@ -425,8 +423,8 @@ export default function App() {
         </AnimatePresence>
       </main>
 
-      {/* Animated Floating Glass Bottom Navigation Dock (visible on all screens when not in Admin) */}
-      {route !== 'admin' && (
+      {/* Animated Floating Glass Bottom Navigation Dock (visible on all screens when not in Admin or Full-Page Chat) */}
+      {route !== 'admin' && route !== 'support' && (
         <div className="pointer-events-none fixed bottom-0 left-0 right-0 z-30 px-2 pb-[max(0.65rem,env(safe-area-inset-bottom))]">
           <motion.nav
             initial={{ y: 28, opacity: 0 }}

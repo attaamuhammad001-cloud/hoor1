@@ -188,6 +188,13 @@ export interface WhatsAppRewardRecord {
   refer_code?: string;
 }
 
+export interface ChatReplyPreview {
+  id: number;
+  sender_role: 'user' | 'admin';
+  message: string;
+  image_url: string | null;
+}
+
 export interface ChatMessage {
   id: number;
   conversation_user_id: number;
@@ -196,6 +203,8 @@ export interface ChatMessage {
   message: string;
   image_url: string | null;
   reactions: Record<string, number[]>;
+  reply_to_id: number | null;
+  reply_to?: ChatReplyPreview | null;
   is_read_by_admin: boolean;
   is_read_by_user: boolean;
   created_at: string;
@@ -212,9 +221,32 @@ export interface ChatThreadSummary {
   is_chat_blocked: boolean;
   online: boolean;
   unread_count: number;
+  last_message_id: number | null;
   last_message: string | null;
   last_sender_role: 'user' | 'admin' | null;
+  last_is_read: boolean;
   last_message_at: string | null;
+}
+
+export interface ChatStatusViewer {
+  user_id: number;
+  full_name: string;
+  mobile: string;
+  avatar_seed: string;
+  viewed_at: string;
+}
+
+export interface ChatStatusItem {
+  id: number;
+  admin_id: number;
+  media_type: 'image' | 'text';
+  image_url: string | null;
+  caption: string;
+  bg_color: string | null;
+  created_at: string;
+  expires_at: string;
+  viewed_by_me?: boolean;
+  views_count?: number;
 }
 
 export type AdminTab =
