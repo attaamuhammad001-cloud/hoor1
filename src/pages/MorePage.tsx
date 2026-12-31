@@ -5,6 +5,7 @@ import { formatDateOnly } from '../lib/api';
 import type { AppRoute, User } from '../types';
 import {
   Icon3DBank,
+  Icon3DCrown,
   Icon3DDeposit,
   Icon3DHeadset,
   Icon3DHistory,
@@ -33,6 +34,7 @@ export function MorePage({
     subtitle: string;
     icon: ReactNode;
   }> = [
+    { route: 'lucky-draw', label: '3D Lucky Draw', subtitle: 'Gold, Laptop, Mobile & Washer · Rs 100/ticket', icon: <Icon3DCrown size={44} /> },
     { route: 'tx-history', label: 'Transaction History', subtitle: 'All credits, debits, earnings & taxes', icon: <Icon3DHistory size={44} /> },
     { route: 'deposit-history', label: 'Deposit History', subtitle: 'Track deposit requests & screenshots', icon: <Icon3DDeposit size={44} /> },
     { route: 'withdraw-history', label: 'Withdrawal History', subtitle: 'Payouts, tax deducted & net amounts', icon: <Icon3DWithdraw size={44} /> },

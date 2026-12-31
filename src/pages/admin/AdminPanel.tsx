@@ -15,6 +15,7 @@ import {
   Menu,
   MessageCircle,
   Settings,
+  Trophy,
   Users,
   WalletCards,
   X,
@@ -24,6 +25,7 @@ import { api, HOOR_LOGO_PATH } from '../../lib/api';
 import { playChatReceiveSound } from '../../lib/chatSounds';
 import { useChatSocket } from '../../lib/useChatSocket';
 import { AdminLiveChatTab } from './AdminLiveChatTab';
+import { AdminLuckyDrawTab } from './AdminLuckyDrawTab';
 import {
   AdminDepositsTab,
   AdminOverviewTab,
@@ -55,6 +57,7 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'plans', label: 'Plans', desc: 'NFT investment plans', icon: <Layers className="h-4 w-4" /> },
   { key: 'team-leader', label: 'Team Leader Plan', desc: '0% commission grant', icon: <Crown className="h-4 w-4" /> },
   { key: 'promos', label: 'Promo Codes', desc: 'Bonus reward codes', icon: <Gift className="h-4 w-4" /> },
+  { key: 'lucky-draw', label: 'Lucky Draw', desc: 'Tickets, 15d timer & winners', icon: <Trophy className="h-4 w-4" /> },
   { key: 'deposit-methods', label: 'Deposit Methods', desc: 'Receiving accounts', icon: <Landmark className="h-4 w-4" /> },
   { key: 'withdrawal-methods', label: 'Withdrawal Methods', desc: 'Payout channels', icon: <WalletCards className="h-4 w-4" /> },
   { key: 'settings', label: 'Settings', desc: 'Rules, tax & ImgBB', icon: <Settings className="h-4 w-4" /> },
@@ -330,6 +333,7 @@ export function AdminPanel({
             {tab === 'plans' && <AdminPlansTab notify={notify} />}
             {tab === 'team-leader' && <AdminTeamLeaderTab notify={notify} />}
             {tab === 'promos' && <AdminPromosTab notify={notify} />}
+            {tab === 'lucky-draw' && <AdminLuckyDrawTab notify={notify} />}
             {tab === 'whatsapp-screenshots' && (
               <AdminWhatsAppScreenshotsTab
                 notify={notify}

@@ -28,6 +28,7 @@ import { WithdrawPage } from './pages/WithdrawPage';
 import { TeamPage } from './pages/TeamPage';
 import { MorePage } from './pages/MorePage';
 import { LiveChatPage } from './pages/LiveChatPage';
+import { LuckyDrawPage } from './pages/LuckyDrawPage';
 import {
   BindAccountPage,
   DepositHistoryPage,
@@ -418,6 +419,14 @@ export default function App() {
                 notify={notify}
               />
             )}
+            {route === 'lucky-draw' && (
+              <LuckyDrawPage
+                user={user}
+                onNavigate={handleNavigate}
+                onUserUpdate={setUser}
+                notify={notify}
+              />
+            )}
             {route === 'admin' && isAdmin && !isImpersonating && (
               <AdminPanel
                 settings={settings}
@@ -448,7 +457,7 @@ export default function App() {
               const active =
                 route === item.route ||
                 (item.route === 'more' &&
-                  ['tx-history', 'deposit-history', 'withdraw-history', 'promo', 'my-plans', 'bind-account', 'support', 'live-chat'].includes(route));
+                  ['tx-history', 'deposit-history', 'withdraw-history', 'promo', 'my-plans', 'bind-account', 'support', 'live-chat', 'lucky-draw'].includes(route));
 
               if (item.center) {
                 return (

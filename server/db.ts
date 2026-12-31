@@ -251,6 +251,31 @@ const MYSQL_MIGRATIONS = [
     UNIQUE KEY uq_status_like (status_id, user_id),
     INDEX idx_status_like_sid (status_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS lucky_draw_config (
+    id INT PRIMARY KEY,
+    title VARCHAR(160) NOT NULL DEFAULT 'Grand 3D Lucky Draw',
+    ticket_price DECIMAL(14,2) NOT NULL DEFAULT 100.00,
+    draw_ends_at DATETIME NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'active',
+    winner_1_name VARCHAR(120) NULL,
+    winner_1_ticket VARCHAR(40) NULL,
+    winner_1_prize VARCHAR(120) NULL,
+    winner_2_name VARCHAR(120) NULL,
+    winner_2_ticket VARCHAR(40) NULL,
+    winner_2_prize VARCHAR(120) NULL,
+    winner_3_name VARCHAR(120) NULL,
+    winner_3_ticket VARCHAR(40) NULL,
+    winner_3_prize VARCHAR(120) NULL,
+    updated_at DATETIME NOT NULL
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS lucky_draw_tickets (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    ticket_code VARCHAR(40) NOT NULL UNIQUE,
+    user_id INT NOT NULL,
+    price DECIMAL(14,2) NOT NULL,
+    created_at DATETIME NOT NULL,
+    INDEX idx_lucky_tickets_user (user_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ];
 
 const SQLITE_MIGRATIONS = [
@@ -684,6 +709,73 @@ const VERSIONED_MIGRATIONS: VersionedMigration[] = [
           )`,
         );
         await db.execute('CREATE INDEX IF NOT EXISTS idx_status_like_sid ON chat_status_likes(status_id)');
+      }
+    },
+  },
+  {
+    version: 8,
+    name: 'add_lucky_draw_tables',
+    async up(db) {
+      if (db.driver === 'mysql') {
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS lucky_draw_config (
+            id INT PRIMARY KEY,
+            title VARCHAR(160) NOT NULL DEFAULT 'Grand 3D Lucky Draw',
+            ticket_price DECIMAL(14,2) NOT NULL DEFAULT 100.00,
+            draw_ends_at DATETIME NOT NULL,
+            status VARCHAR(20) NOT NULL DEFAULT 'active',
+            winner_1_name VARCHAR(120) NULL,
+            winner_1_ticket VARCHAR(40) NULL,
+            winner_1_prize VARCHAR(120) NULL,
+            winner_2_name VARCHAR(120) NULL,
+            winner_2_ticket VARCHAR(40) NULL,
+            winner_2_prize VARCHAR(120) NULL,
+            winner_3_name VARCHAR(120) NULL,
+            winner_3_ticket VARCHAR(40) NULL,
+            winner_3_prize VARCHAR(120) NULL,
+            updated_at DATETIME NOT NULL
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+        );
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS lucky_draw_tickets (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            ticket_code VARCHAR(40) NOT NULL UNIQUE,
+            user_id INT NOT NULL,
+            price DECIMAL(14,2) NOT NULL,
+            created_at DATETIME NOT NULL,
+            INDEX idx_lucky_tickets_user (user_id)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+        );
+      } else {
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS lucky_draw_config (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT 'Grand 3D Lucky Draw',
+            ticket_price REAL NOT NULL DEFAULT 100,
+            draw_ends_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            winner_1_name TEXT NULL,
+            winner_1_ticket TEXT NULL,
+            winner_1_prize TEXT NULL,
+            winner_2_name TEXT NULL,
+            winner_2_ticket TEXT NULL,
+            winner_2_prize TEXT NULL,
+            winner_3_name TEXT NULL,
+            winner_3_ticket TEXT NULL,
+            winner_3_prize TEXT NULL,
+            updated_at TEXT NOT NULL
+          )`,
+        );
+        await db.execute(
+          `CREATE TABLE IF NOT EXISTS lucky_draw_tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_code TEXT NOT NULL UNIQUE,
+            user_id INTEGER NOT NULL,
+            price REAL NOT NULL,
+            created_at TEXT NOT NULL
+          )`,
+        );
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_lucky_tickets_user ON lucky_draw_tickets(user_id)');
       }
     },
   },

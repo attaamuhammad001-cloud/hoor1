@@ -14,6 +14,7 @@ import {
   getDb,
   getSetting,
   initDatabase,
+  parseSqlDate,
   roundMoney,
   setSetting,
   toSqlDate,
@@ -3201,6 +3202,392 @@ async function startServer() {
       res.status(201).json({ message: dto });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Could not send reply.' });
+    }
+  });
+
+  // =====================================================================
+  // GRAND 3D LUCKY DRAW ROUTES (USER + ADMIN)
+  // =====================================================================
+  const ensureLuckyDrawConfig = async (db: ReturnType<typeof getDb>) => {
+    const existing = await db.queryOne<Record<string, any>>(
+      'SELECT * FROM lucky_draw_config WHERE id = 1',
+    );
+    if (existing) return existing;
+    const now = new Date();
+    const endsAt = new Date(now.getTime() + 15 * 24 * 60 * 60 * 1000);
+    const nowStr = toSqlDate(now);
+    const endsStr = toSqlDate(endsAt);
+    try {
+      await db.execute(
+        `INSERT INTO lucky_draw_config
+         (id, title, ticket_price, draw_ends_at, status, winner_1_prize, winner_2_prize, winner_3_prize, updated_at)
+         VALUES (1, ?, 100, ?, 'active', ?, ?, ?, ?)`,
+        [
+          'Grand 3D Lucky Draw',
+          endsStr,
+          '24K Gold Collection / Pro Laptop',
+          'Flagship 5G Smartphone',
+          'Smart Inverter Washing Machine',
+          nowStr,
+        ],
+      );
+    } catch {
+      // race-safe if inserted concurrently
+    }
+    return (await db.queryOne<Record<string, any>>('SELECT * FROM lucky_draw_config WHERE id = 1'))!;
+  };
+
+  const formatLuckyDrawConfig = (row: Record<string, any>) => ({
+    id: Number(row.id || 1),
+    title: String(row.title || 'Grand 3D Lucky Draw'),
+    ticket_price: roundMoney(Number(row.ticket_price || 100)),
+    draw_ends_at: String(row.draw_ends_at),
+    status: row.status === 'announced' ? 'announced' : 'active',
+    updated_at: String(row.updated_at || row.draw_ends_at),
+    winners: [
+      {
+        rank: 1 as const,
+        name: String(row.winner_1_name || '').trim(),
+        ticket_code: String(row.winner_1_ticket || '').trim(),
+        prize: String(row.winner_1_prize || '24K Gold Collection / Pro Laptop').trim(),
+      },
+      {
+        rank: 2 as const,
+        name: String(row.winner_2_name || '').trim(),
+        ticket_code: String(row.winner_2_ticket || '').trim(),
+        prize: String(row.winner_2_prize || 'Flagship 5G Smartphone').trim(),
+      },
+      {
+        rank: 3 as const,
+        name: String(row.winner_3_name || '').trim(),
+        ticket_code: String(row.winner_3_ticket || '').trim(),
+        prize: String(row.winner_3_prize || 'Smart Inverter Washing Machine').trim(),
+      },
+    ],
+  });
+
+  const generateLuckyTicketCode = (): string => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = crypto.randomBytes(6);
+    let suffix = '';
+    for (let i = 0; i < 6; i++) {
+      suffix += alphabet[bytes[i] % alphabet.length];
+    }
+    return `LD-${suffix}`;
+  };
+
+  app.get('/api/lucky-draw', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const cfgRow = await ensureLuckyDrawConfig(db);
+      const config = formatLuckyDrawConfig(cfgRow);
+
+      const totals = await db.queryOne<{ total_tickets: number; total_participants: number }>(
+        `SELECT COUNT(*) AS total_tickets, COUNT(DISTINCT user_id) AS total_participants
+         FROM lucky_draw_tickets`,
+      );
+      const myCountRow = await db.queryOne<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM lucky_draw_tickets WHERE user_id = ?',
+        [userId],
+      );
+      const myTickets = await db.query<Record<string, any>>(
+        `SELECT id, ticket_code, user_id, price, created_at
+         FROM lucky_draw_tickets
+         WHERE user_id = ?
+         ORDER BY id DESC
+         LIMIT 200`,
+        [userId],
+      );
+      const freshUser = await db.queryOne<Record<string, any>>(
+        'SELECT deposit_balance FROM users WHERE id = ?',
+        [userId],
+      );
+
+      const totalTickets = Number(totals?.total_tickets || 0);
+      const myTicketsCount = Number(myCountRow?.cnt || 0);
+      const chancePercent =
+        totalTickets > 0 ? Math.round((myTicketsCount / totalTickets) * 10000) / 100 : 0;
+
+      res.json({
+        config,
+        total_tickets: totalTickets,
+        total_participants: Number(totals?.total_participants || 0),
+        my_tickets_count: myTicketsCount,
+        my_chance_percent: chancePercent,
+        deposit_balance: roundMoney(Number(freshUser?.deposit_balance || 0)),
+        my_tickets: myTickets.map((t) => ({
+          id: Number(t.id),
+          ticket_code: String(t.ticket_code),
+          user_id: Number(t.user_id),
+          price: roundMoney(Number(t.price)),
+          created_at: String(t.created_at),
+        })),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not load Lucky Draw details.' });
+    }
+  });
+
+  app.post('/api/lucky-draw/buy', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const userId = req.currentUser!.id;
+      const qtyRaw = Number(req.body?.quantity);
+      const quantity = Number.isFinite(qtyRaw) ? Math.floor(qtyRaw) : 0;
+      if (quantity < 1 || quantity > 100) {
+        return res.status(400).json({ error: 'Please select between 1 and 100 tickets per purchase.' });
+      }
+
+      const cfgRow = await ensureLuckyDrawConfig(db);
+      if (cfgRow.status === 'announced') {
+        return res.status(400).json({ error: 'This Lucky Draw round has already announced winners.' });
+      }
+      const endsDate = parseSqlDate(cfgRow.draw_ends_at);
+      if (endsDate && endsDate.getTime() <= Date.now()) {
+        return res.status(400).json({ error: 'This Lucky Draw timer has ended. Wait for winner announcement.' });
+      }
+
+      const ticketPrice = roundMoney(Math.max(1, Number(cfgRow.ticket_price || 100)));
+      const totalCost = roundMoney(ticketPrice * quantity);
+      const nowStr = toSqlDate();
+
+      const result = await db.transaction(async (tx) => {
+        const debit = await tx.execute(
+          `UPDATE users
+           SET deposit_balance = deposit_balance - ?, updated_at = ?
+           WHERE id = ? AND deposit_balance >= ?`,
+          [totalCost, nowStr, userId, totalCost],
+        );
+        if (debit.affectedRows === 0) {
+          throw Object.assign(
+            new Error(
+              `Insufficient Deposit Balance. You need Rs ${totalCost.toLocaleString('en-PK')} to buy ${quantity} ticket${quantity > 1 ? 's' : ''}.`,
+            ),
+            { statusCode: 400 },
+          );
+        }
+
+        const purchased: Array<{ id: number; ticket_code: string; user_id: number; price: number; created_at: string }> = [];
+        for (let i = 0; i < quantity; i++) {
+          let inserted = false;
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const code = generateLuckyTicketCode();
+            try {
+              const ins = await tx.execute(
+                `INSERT INTO lucky_draw_tickets (ticket_code, user_id, price, created_at)
+                 VALUES (?, ?, ?, ?)`,
+                [code, userId, ticketPrice, nowStr],
+              );
+              purchased.push({
+                id: ins.insertId,
+                ticket_code: code,
+                user_id: userId,
+                price: ticketPrice,
+                created_at: nowStr,
+              });
+              inserted = true;
+              break;
+            } catch {
+              // retry on rare code collision
+            }
+          }
+          if (!inserted) {
+            throw new Error('Could not generate unique ticket code. Please try again.');
+          }
+        }
+
+        await tx.execute(
+          `INSERT INTO transactions (user_id, type, direction, balance_type, amount, meta_json, description, status, created_at)
+           VALUES (?, 'lucky_draw', 'debit', 'deposit', ?, ?, ?, 'completed', ?)`,
+          [
+            userId,
+            totalCost,
+            JSON.stringify({
+              quantity,
+              ticket_price: ticketPrice,
+              ticket_codes: purchased.map((p) => p.ticket_code),
+            }),
+            `Lucky Draw — ${quantity} ticket${quantity > 1 ? 's' : ''} purchased`,
+            nowStr,
+          ],
+        );
+
+        const freshUser = await tx.queryOne<Record<string, any>>('SELECT * FROM users WHERE id = ?', [userId]);
+        const totals = await tx.queryOne<{ total_tickets: number }>(
+          'SELECT COUNT(*) AS total_tickets FROM lucky_draw_tickets',
+        );
+        const myCount = await tx.queryOne<{ cnt: number }>(
+          'SELECT COUNT(*) AS cnt FROM lucky_draw_tickets WHERE user_id = ?',
+          [userId],
+        );
+
+        return {
+          user: sanitizeUser(freshUser),
+          purchased,
+          total_tickets: Number(totals?.total_tickets || 0),
+          my_tickets_count: Number(myCount?.cnt || 0),
+        };
+      });
+
+      const chancePercent =
+        result.total_tickets > 0
+          ? Math.round((result.my_tickets_count / result.total_tickets) * 10000) / 100
+          : 0;
+
+      res.status(201).json({
+        message: `${quantity} Lucky Draw ticket${quantity > 1 ? 's' : ''} purchased!`,
+        user: result.user,
+        purchased_tickets: result.purchased,
+        total_tickets: result.total_tickets,
+        my_tickets_count: result.my_tickets_count,
+        my_chance_percent: chancePercent,
+      });
+    } catch (err: any) {
+      res.status(Number(err?.statusCode) || 500).json({
+        error: err.message || 'Could not purchase Lucky Draw tickets.',
+      });
+    }
+  });
+
+  app.get('/api/admin/lucky-draw', requireAdmin, async (_req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const cfgRow = await ensureLuckyDrawConfig(db);
+      const config = formatLuckyDrawConfig(cfgRow);
+
+      const totals = await db.queryOne<{
+        total_tickets: number;
+        total_revenue: number;
+        total_participants: number;
+      }>(
+        `SELECT COUNT(*) AS total_tickets,
+                COALESCE(SUM(price), 0) AS total_revenue,
+                COUNT(DISTINCT user_id) AS total_participants
+         FROM lucky_draw_tickets`,
+      );
+      const totalTickets = Number(totals?.total_tickets || 0);
+
+      const summaryRows = await db.query<Record<string, any>>(
+        `SELECT t.user_id,
+                u.full_name,
+                u.mobile,
+                u.refer_code,
+                COUNT(t.id) AS ticket_count,
+                COALESCE(SUM(t.price), 0) AS total_spent,
+                MAX(t.created_at) AS last_purchased_at
+         FROM lucky_draw_tickets t
+         INNER JOIN users u ON u.id = t.user_id
+         GROUP BY t.user_id, u.full_name, u.mobile, u.refer_code
+         ORDER BY ticket_count DESC, last_purchased_at DESC`,
+      );
+
+      const ticketRows = await db.query<Record<string, any>>(
+        `SELECT t.id, t.ticket_code, t.user_id, t.price, t.created_at,
+                u.full_name, u.mobile, u.refer_code
+         FROM lucky_draw_tickets t
+         INNER JOIN users u ON u.id = t.user_id
+         ORDER BY t.id DESC
+         LIMIT 500`,
+      );
+
+      res.json({
+        config,
+        stats: {
+          total_tickets: totalTickets,
+          total_revenue: roundMoney(Number(totals?.total_revenue || 0)),
+          total_participants: Number(totals?.total_participants || 0),
+        },
+        user_summaries: summaryRows.map((r) => {
+          const count = Number(r.ticket_count || 0);
+          return {
+            user_id: Number(r.user_id),
+            full_name: String(r.full_name || 'Unknown'),
+            mobile: String(r.mobile || ''),
+            refer_code: String(r.refer_code || ''),
+            ticket_count: count,
+            total_spent: roundMoney(Number(r.total_spent || 0)),
+            chance_percent: totalTickets > 0 ? Math.round((count / totalTickets) * 10000) / 100 : 0,
+            last_purchased_at: String(r.last_purchased_at || ''),
+          };
+        }),
+        tickets: ticketRows.map((t) => ({
+          id: Number(t.id),
+          ticket_code: String(t.ticket_code),
+          user_id: Number(t.user_id),
+          price: roundMoney(Number(t.price || 0)),
+          created_at: String(t.created_at),
+          full_name: String(t.full_name || 'Unknown'),
+          mobile: String(t.mobile || ''),
+          refer_code: String(t.refer_code || ''),
+        })),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not load Lucky Draw admin data.' });
+    }
+  });
+
+  app.put('/api/admin/lucky-draw', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const existing = await ensureLuckyDrawConfig(db);
+
+      const title = String(req.body?.title ?? existing.title ?? 'Grand 3D Lucky Draw').trim().slice(0, 140) || 'Grand 3D Lucky Draw';
+      const priceNum = Number(req.body?.ticket_price ?? existing.ticket_price ?? 100);
+      if (!Number.isFinite(priceNum) || priceNum < 1 || priceNum > 1000000) {
+        return res.status(400).json({ error: 'Ticket price must be between Rs 1 and Rs 1,000,000.' });
+      }
+      const status = req.body?.status === 'announced' ? 'announced' : 'active';
+
+      let drawEndsAt = String(existing.draw_ends_at);
+      if (req.body?.reset_days) {
+        const days = Math.max(1, Math.min(365, Math.floor(Number(req.body.reset_days))));
+        drawEndsAt = toSqlDate(new Date(Date.now() + days * 24 * 60 * 60 * 1000));
+      } else if (typeof req.body?.draw_ends_at === 'string' && req.body.draw_ends_at.trim()) {
+        const parsed = new Date(req.body.draw_ends_at.trim());
+        if (!Number.isNaN(parsed.getTime())) {
+          drawEndsAt = toSqlDate(parsed);
+        }
+      }
+
+      const cleanField = (v: unknown, max = 120) => String(v ?? '').trim().slice(0, max);
+
+      await db.execute(
+        `UPDATE lucky_draw_config
+         SET title = ?,
+             ticket_price = ?,
+             draw_ends_at = ?,
+             status = ?,
+             winner_1_name = ?, winner_1_ticket = ?, winner_1_prize = ?,
+             winner_2_name = ?, winner_2_ticket = ?, winner_2_prize = ?,
+             winner_3_name = ?, winner_3_ticket = ?, winner_3_prize = ?,
+             updated_at = ?
+         WHERE id = 1`,
+        [
+          title,
+          roundMoney(priceNum),
+          drawEndsAt,
+          status,
+          cleanField(req.body?.winner_1_name, 120) || null,
+          cleanField(req.body?.winner_1_ticket, 40) || null,
+          cleanField(req.body?.winner_1_prize, 120) || '24K Gold Collection / Pro Laptop',
+          cleanField(req.body?.winner_2_name, 120) || null,
+          cleanField(req.body?.winner_2_ticket, 40) || null,
+          cleanField(req.body?.winner_2_prize, 120) || 'Flagship 5G Smartphone',
+          cleanField(req.body?.winner_3_name, 120) || null,
+          cleanField(req.body?.winner_3_ticket, 40) || null,
+          cleanField(req.body?.winner_3_prize, 120) || 'Smart Inverter Washing Machine',
+          toSqlDate(),
+        ],
+      );
+
+      const updated = await db.queryOne<Record<string, any>>('SELECT * FROM lucky_draw_config WHERE id = 1');
+      res.json({
+        message: 'Lucky Draw settings & winners updated successfully!',
+        config: formatLuckyDrawConfig(updated!),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not update Lucky Draw settings.' });
     }
   });
 

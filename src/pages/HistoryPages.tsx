@@ -105,6 +105,7 @@ export function TransactionHistoryPage({ onNavigate }: { onNavigate: (route: App
     { key: 'referral_commission', label: 'Commissions' },
     { key: 'promo_reward', label: 'Promo' },
     { key: 'withdrawal', label: 'Withdrawals' },
+    { key: 'lucky_draw', label: 'Lucky Draw' },
     { key: 'plan_activation', label: 'Plans' },
   ];
 

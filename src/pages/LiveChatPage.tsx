@@ -450,13 +450,13 @@ export function LiveChatPage({
           ? { top: `${viewportBox.top}px`, height: `${viewportBox.height}px` }
           : undefined
       }
-      className="fixed inset-x-0 top-0 z-[130] flex h-[100dvh] flex-col bg-[#EFEAE2]"
+      className="fixed inset-x-0 top-0 z-[130] flex h-[100dvh] w-full max-w-[100vw] flex-col overflow-hidden bg-[#EFEAE2]"
     >
       {/* Full-Page Responsive Messenger Shell */}
-      <div className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 overflow-hidden bg-white shadow-2xl lg:my-3 lg:rounded-3xl lg:border lg:border-black/10">
+      <div className="mx-auto flex min-h-0 min-w-0 w-full max-w-[1440px] flex-1 overflow-hidden bg-white shadow-2xl lg:my-3 lg:rounded-3xl lg:border lg:border-black/10">
         {/* LEFT PANE: Chats | Status Tabs */}
         <aside
-          className={`flex w-full flex-col border-r border-black/10 bg-white lg:w-[370px] lg:shrink-0 ${
+          className={`flex min-w-0 w-full flex-col border-r border-black/10 bg-white lg:w-[370px] lg:shrink-0 ${
             mobileView === 'chat' ? 'hidden lg:flex' : 'flex'
           }`}
         >
@@ -791,13 +791,13 @@ export function LiveChatPage({
 
         {/* RIGHT PANE: Authentic WhatsApp-Style Chat Window with Doodle Wallpaper */}
         <section
-          className={`hoor-chat-doodle relative flex min-h-0 flex-1 flex-col ${
+          className={`hoor-chat-doodle relative flex min-h-0 min-w-0 w-full flex-1 flex-col overflow-x-hidden ${
             mobileView === 'home' ? 'hidden lg:flex' : 'flex'
           }`}
         >
           {/* Chat Conversation Header */}
-          <div className="relative z-10 flex shrink-0 items-center justify-between gap-2 bg-gradient-to-r from-[#008069] to-[#075E54] px-3 py-2.5 text-white shadow-sm sm:px-4">
-            <div className="flex min-w-0 items-center gap-2.5">
+          <div className="relative z-10 flex w-full min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden bg-gradient-to-r from-[#008069] to-[#075E54] px-2.5 py-2.5 text-white shadow-sm sm:px-4">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
               <button
                 type="button"
                 data-no-morph="true"
@@ -853,16 +853,17 @@ export function LiveChatPage({
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5">
               {statuses.length > 0 && (
                 <button
                   type="button"
                   data-no-morph="true"
                   onClick={() => openStatusAt(0)}
-                  className="inline-flex h-9 items-center gap-1 rounded-full bg-white/15 px-3 text-[11px] font-extrabold text-white transition hover:bg-white/25"
+                  className="inline-flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-white/15 px-2.5 text-[11px] font-extrabold text-white transition hover:bg-white/25"
                 >
-                  <CircleDot className="h-3.5 w-3.5 text-[#25D366]" />
-                  <span>Status ({statuses.length})</span>
+                  <CircleDot className="h-3.5 w-3.5 shrink-0 text-[#25D366]" />
+                  <span>{statuses.length}</span>
+                  <span className="hidden sm:inline">Status</span>
                 </button>
               )}
               <button
@@ -870,7 +871,7 @@ export function LiveChatPage({
                 data-no-morph="true"
                 onClick={() => onNavigate('dashboard')}
                 aria-label="Exit Live Chat"
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/22"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/12 text-white transition hover:bg-white/22"
               >
                 <Home className="h-4 w-4" />
               </button>
@@ -878,7 +879,7 @@ export function LiveChatPage({
           </div>
 
           {/* Scrollable Messages Stream */}
-          <div className="relative z-10 min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain px-3 py-4 sm:px-6">
+          <div className="relative z-10 min-h-0 w-full flex-1 space-y-2.5 overflow-y-auto overflow-x-hidden overscroll-contain px-2.5 py-4 sm:px-6">
             {loading ? (
               <div className="flex flex-col items-center justify-center gap-2 py-14 text-xs font-bold text-[#54656F]">
                 <Loader2 className="h-5 w-5 animate-spin text-[#008069]" />
@@ -1015,7 +1016,7 @@ export function LiveChatPage({
               {/* Composer Bar (Photo + Text ONLY — no voice button) */}
               <form
                 onSubmit={(e) => void handleSend(e)}
-                className="flex items-center gap-2 border-t border-black/8 px-2.5 py-2.5 sm:px-4"
+                className="flex w-full min-w-0 items-center gap-2 border-t border-black/8 px-2.5 py-2.5 sm:px-4"
               >
                 <input
                   ref={fileInputRef}

@@ -1185,7 +1185,7 @@ export function AdminLiveChatTab({
 
         {/* RIGHT CONVERSATION CONSOLE */}
         <section
-          className={`hoor-chat-doodle relative flex min-h-0 flex-col ${
+          className={`hoor-chat-doodle relative flex min-h-0 min-w-0 w-full flex-col overflow-x-hidden ${
             !selectedUserId ? 'hidden lg:flex' : 'flex'
           }`}
         >
@@ -1312,7 +1312,7 @@ export function AdminLiveChatTab({
               </div>
 
               {/* Scrollable Messages Stream */}
-              <div className="relative z-10 min-h-0 flex-1 space-y-2.5 overflow-y-auto p-4">
+              <div className="relative z-10 min-h-0 w-full flex-1 space-y-2.5 overflow-y-auto overflow-x-hidden p-3 sm:p-4">
                 {loadingMessages ? (
                   <LoadingSkeleton rows={3} />
                 ) : messages.length === 0 ? (

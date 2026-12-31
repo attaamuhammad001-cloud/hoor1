@@ -263,9 +263,13 @@ export function ChatMessageBubble({
         initial={{ opacity: 0, y: 10, scale: 0.95 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ type: 'spring', stiffness: 420, damping: 28, mass: 0.7 }}
-        className={`group relative flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+        className={`group relative flex w-full min-w-0 flex-col ${isMine ? 'items-end' : 'items-start'}`}
       >
-        <div className={`flex max-w-[86%] items-end gap-1.5 ${isMine ? 'flex-row-reverse' : 'flex-row'}`}>
+        <div
+          className={`flex min-w-0 max-w-[90%] items-end gap-1.5 sm:max-w-[80%] ${
+            isMine ? 'flex-row-reverse' : 'flex-row'
+          }`}
+        >
           <motion.div
             ref={bubbleRef}
             onPointerDown={handlePointerDown}
@@ -279,7 +283,7 @@ export function ChatMessageBubble({
             }}
             style={{ WebkitTouchCallout: 'none' }}
             whileTap={{ scale: 0.975 }}
-            className={`relative select-none touch-pan-y rounded-2xl px-3 py-2 text-[13.5px] leading-relaxed shadow-[0_1px_2px_rgba(11,20,26,0.13)] transition-shadow ${bubbleColors} ${
+            className={`relative min-w-0 max-w-full select-none overflow-hidden touch-pan-y rounded-2xl px-3 py-2 text-[13.5px] leading-relaxed shadow-[0_1px_2px_rgba(11,20,26,0.13)] transition-shadow ${bubbleColors} ${
               menuOpen ? 'ring-2 ring-[#00A884] shadow-lg' : ''
             }`}
           >
@@ -352,7 +356,7 @@ export function ChatMessageBubble({
                   if (didLongPressRef.current) return;
                   setLightboxOpen(true);
                 }}
-                className="group/img relative mb-1.5 block w-full overflow-hidden rounded-xl border border-black/8 bg-black/5 text-left"
+                className="group/img relative mb-1.5 block w-[220px] max-w-full overflow-hidden rounded-xl border border-black/8 bg-black/5 text-left sm:w-[270px]"
               >
                 <img
                   src={message.image_url}
@@ -360,7 +364,7 @@ export function ChatMessageBubble({
                   referrerPolicy="no-referrer"
                   loading="lazy"
                   draggable={false}
-                  className="max-h-60 w-full min-w-[160px] object-cover transition duration-300 group-hover/img:scale-[1.03]"
+                  className="block max-h-60 w-full object-cover transition duration-300 group-hover/img:scale-[1.03]"
                 />
                 <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-lg bg-black/60 px-2 py-0.5 text-[10px] font-bold text-white">
                   <ZoomIn className="h-3 w-3" />
@@ -370,7 +374,7 @@ export function ChatMessageBubble({
             )}
 
             {message.message && (
-              <p className="whitespace-pre-wrap break-words font-medium text-[#111B21]">
+              <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] font-medium text-[#111B21]">
                 {message.message}
               </p>
             )}

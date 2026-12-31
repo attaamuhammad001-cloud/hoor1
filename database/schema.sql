@@ -231,3 +231,31 @@ CREATE TABLE IF NOT EXISTS chat_status_likes (
   UNIQUE KEY uq_status_like (status_id, user_id),
   INDEX idx_status_like_sid (status_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS lucky_draw_config (
+  id INT PRIMARY KEY,
+  title VARCHAR(160) NOT NULL DEFAULT 'Grand 3D Lucky Draw',
+  ticket_price DECIMAL(14,2) NOT NULL DEFAULT 100.00,
+  draw_ends_at DATETIME NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'active',
+  winner_1_name VARCHAR(120) NULL,
+  winner_1_ticket VARCHAR(40) NULL,
+  winner_1_prize VARCHAR(120) NULL,
+  winner_2_name VARCHAR(120) NULL,
+  winner_2_ticket VARCHAR(40) NULL,
+  winner_2_prize VARCHAR(120) NULL,
+  winner_3_name VARCHAR(120) NULL,
+  winner_3_ticket VARCHAR(40) NULL,
+  winner_3_prize VARCHAR(120) NULL,
+  updated_at DATETIME NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS lucky_draw_tickets (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  ticket_code VARCHAR(40) NOT NULL UNIQUE,
+  user_id INT NOT NULL,
+  price DECIMAL(14,2) NOT NULL,
+  created_at DATETIME NOT NULL,
+  INDEX idx_lucky_tickets_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+

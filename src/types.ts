@@ -173,6 +173,7 @@ export type AppRoute =
   | 'bind-account'
   | 'support'
   | 'live-chat'
+  | 'lucky-draw'
   | 'admin';
 
 export interface WhatsAppRewardRecord {
@@ -282,4 +283,44 @@ export type AdminTab =
   | 'promos'
   | 'deposit-methods'
   | 'withdrawal-methods'
+  | 'lucky-draw'
   | 'settings';
+
+export interface LuckyDrawWinnerSlot {
+  rank: 1 | 2 | 3;
+  name: string;
+  ticket_code: string;
+  prize: string;
+}
+
+export interface LuckyDrawConfig {
+  id: number;
+  title: string;
+  ticket_price: number;
+  draw_ends_at: string;
+  status: 'active' | 'announced';
+  winners: LuckyDrawWinnerSlot[];
+  updated_at: string;
+}
+
+export interface LuckyDrawTicket {
+  id: number;
+  ticket_code: string;
+  user_id: number;
+  price: number;
+  created_at: string;
+  full_name?: string;
+  mobile?: string;
+  refer_code?: string;
+}
+
+export interface LuckyDrawUserSummary {
+  user_id: number;
+  full_name: string;
+  mobile: string;
+  refer_code: string;
+  ticket_count: number;
+  total_spent: number;
+  chance_percent: number;
+  last_purchased_at: string;
+}

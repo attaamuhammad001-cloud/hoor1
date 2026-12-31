@@ -320,6 +320,39 @@ export function DashboardPage({
         </span>
       </motion.button>
 
+      {/* 3B. Grand 3D Lucky Draw Spotlight Banner */}
+      <motion.button
+        type="button"
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.3, delay: 0.1 }}
+        whileTap={{ scale: 0.985 }}
+        onClick={() => onNavigate('lucky-draw')}
+        className="hoor-sheen flex w-full items-center justify-between gap-3 overflow-hidden rounded-[1.8rem] border-2 border-amber-300/80 bg-gradient-to-r from-[#061B3F] via-[#0B409C] to-[#007A43] px-4 py-3.5 text-left text-white shadow-[0_18px_38px_-16px_rgba(11,64,156,0.58)] sm:px-5"
+      >
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="shrink-0">
+            <Icon3DCrown size={46} className="!rounded-2xl shadow-lg" />
+          </div>
+          <div className="min-w-0">
+            <p className="flex items-center gap-1 text-[10.5px] font-extrabold uppercase tracking-wider text-amber-300">
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Interactive 3D Showroom · 15 Days</span>
+            </p>
+            <p className="truncate text-base font-extrabold sm:text-lg">
+              Grand Lucky Draw — Rs 100 Ticket
+            </p>
+            <p className="truncate text-[11px] text-sky-100/90">
+              Gold · Laptop · Mobile · Washer — 3 Winners!
+            </p>
+          </div>
+        </div>
+        <span className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-gradient-to-r from-[#FFE374] to-[#F0B323] px-3 py-2 text-xs font-extrabold text-[#0A1F44] shadow-sm">
+          <span>Enter 3D</span>
+          <ChevronRight className="h-3.5 w-3.5" />
+        </span>
+      </motion.button>
+
       {/* 4. Quick Actions Dock (includes Free PKR & Certificates!) */}
       <motion.section
         initial={{ opacity: 0, y: 12 }}
